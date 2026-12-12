@@ -1,9 +1,6 @@
 import {
-  MOTLYDataNode,
   MOTLYNode,
-  MOTLYRef,
   MOTLYValue,
-  isRef,
   isEnvRef,
   getProperty,
 } from "../../interface/src/types";
@@ -15,8 +12,8 @@ import {
 export type MotPath = (string | number)[];
 
 /**
- * A resolved value in a Mot node. References have been followed, env vars
- * substituted, and deletions consumed. Used by {@link MotFactory} to
+ * A resolved value in a Mot node. Env vars have been substituted and
+ * deletions consumed. Used by {@link MotFactory} to
  * communicate the resolved value to custom Mot implementations.
  */
 export type MotResolvedValue<M extends Mot = Mot> =
@@ -28,20 +25,8 @@ export type MotResolvedValue<M extends Mot = Mot> =
   | undefined;
 
 /**
- * Reference data from the parse tree: how many levels up, and the path
- * segments to follow. Passed to {@link MotFactory.createRefMot} so
- * implementations can preserve reference structure for serialization.
- */
-export interface MotRefData {
-  /** Number of `^` ups (0 = absolute from root). */
-  readonly linkUps: number;
-  /** Path segments: property names (string) or array indices (number). */
-  readonly linkTo: readonly (string | number)[];
-}
-
-/**
  * Factory for creating Mot instances. Pass via {@link GetMotOptions.factory}
- * to control what objects {@link buildMot} produces (e.g., Tags with read
+ * to control what objects `MOTLYResult.getMot` produces (e.g., Tags with read
  * tracking).
  *
  * The factory's {@link createMot} receives a resolved value and a mutable
@@ -51,15 +36,11 @@ export interface MotRefData {
 export interface MotFactory<M extends Mot = Mot> {
   /** Create a resolved Mot from a value and a lazily-populated properties Map. */
   createMot(value: MotResolvedValue<M>, properties: Map<string, M>): M;
-  /** Create a reference Mot that delegates all reads to the resolved target. */
-  createRefMot(ref: MotRefData, target: M): M;
   /** The singleton representing a missing/nonexistent node. */
   undefinedMot: M;
 }
 
-/**
- * Options for {@link buildMot} and {@link MOTLYSession.getMot}.
- */
+/** Options for `MOTLYResult.getMot`. */
 export interface GetMotOptions<M extends Mot = Mot> {
   /** Environment variable map for resolving `@env.NAME` references. */
   env?: Record<string, string | undefined>;
@@ -75,8 +56,8 @@ export interface GetMotOptions<M extends Mot = Mot> {
  * A resolved, read-only view of a MOTLY node.
  *
  * Every `Mot` has two independent aspects: a **value** (scalar, array, or
- * nothing) and **properties** (named child Mots). References have been
- * followed, environment variables substituted, and deletions consumed.
+ * nothing) and **properties** (named child Mots). Environment variables have
+ * been substituted and deletions consumed.
  *
  * Navigation with {@link get} never returns `undefined` — missing paths
  * produce the **Undefined Mot**, a singleton where `exists` is `false`
@@ -87,9 +68,8 @@ export interface GetMotOptions<M extends Mot = Mot> {
  * const port = config.numeric("server", "port");       // equivalent shorthand
  * ```
  *
- * Mot is an abstract class with three concrete subclasses:
+ * Mot is an abstract class with two concrete subclasses:
  * - {@link MotValue} — a concrete node with a value and/or properties.
- * - `MotRef` — a reference that delegates all reads to a resolved target.
  * - `MotUndefined` — the singleton representing a missing node.
  *
  * Shared logic (path dispatch, array extraction, `has`) lives in the
@@ -99,9 +79,6 @@ export interface GetMotOptions<M extends Mot = Mot> {
 export abstract class Mot {
   /** `true` for any real node (including flags with no value). `false` only for the Undefined Mot. */
   abstract readonly exists: boolean;
-
-  /** `true` if this Mot is a reference to another node (delegates reads to target). */
-  abstract readonly isRef: boolean;
 
   /** Leaf: string value at this node, or undefined. */
   protected abstract _text(): string | undefined;
@@ -179,10 +156,18 @@ export abstract class Mot {
 
   /**
    * The array elements as Mots, or `undefined` if the value is not an array.
-   * If path segments are provided, navigates first via {@link get}.
+   * Each call returns a new array. If path segments are provided, navigates
+   * first via {@link get}.
    */
   values(...path: MotPath): Mot[] | undefined {
-    return this.get(...path)._values();
+    return this.get(...path)._values()?.slice();
+  }
+
+  /** Element `index` of `mot`'s array value, or `undefined` if there is none. */
+  protected static elementAt(mot: Mot, index: number): Mot | undefined {
+    const arr = mot._values();
+    if (!arr || !Number.isInteger(index) || index < 0 || index >= arr.length) return undefined;
+    return arr[index];
   }
 
   /**
@@ -190,15 +175,7 @@ export abstract class Mot {
    * If path segments are provided, navigates first via {@link get}.
    */
   texts(...path: MotPath): string[] | undefined {
-    const vals = this.get(...path)._values();
-    if (!vals) return undefined;
-    const result: string[] = [];
-    for (const m of vals) {
-      const t = m._text();
-      if (t === undefined) return undefined;
-      result.push(t);
-    }
-    return result;
+    return this.elementValues(path, (m) => m._text());
   }
 
   /**
@@ -206,15 +183,7 @@ export abstract class Mot {
    * If path segments are provided, navigates first via {@link get}.
    */
   numerics(...path: MotPath): number[] | undefined {
-    const vals = this.get(...path)._values();
-    if (!vals) return undefined;
-    const result: number[] = [];
-    for (const m of vals) {
-      const n = m._numeric();
-      if (n === undefined) return undefined;
-      result.push(n);
-    }
-    return result;
+    return this.elementValues(path, (m) => m._numeric());
   }
 
   /**
@@ -222,15 +191,7 @@ export abstract class Mot {
    * If path segments are provided, navigates first via {@link get}.
    */
   booleans(...path: MotPath): boolean[] | undefined {
-    const vals = this.get(...path)._values();
-    if (!vals) return undefined;
-    const result: boolean[] = [];
-    for (const m of vals) {
-      const b = m._boolean();
-      if (b === undefined) return undefined;
-      result.push(b);
-    }
-    return result;
+    return this.elementValues(path, (m) => m._boolean());
   }
 
   /**
@@ -238,13 +199,21 @@ export abstract class Mot {
    * If path segments are provided, navigates first via {@link get}.
    */
   dates(...path: MotPath): Date[] | undefined {
-    const vals = this.get(...path)._values();
-    if (!vals) return undefined;
-    const result: Date[] = [];
-    for (const m of vals) {
-      const d = m._date();
-      if (d === undefined) return undefined;
-      result.push(d);
+    return this.elementValues(path, (m) => m._date());
+  }
+
+  /**
+   * `leaf` of every element of the array at `path`, or `undefined` if there
+   * is no array there or `leaf` gives `undefined` for any element.
+   */
+  private elementValues<T>(path: MotPath, leaf: (element: Mot) => T | undefined): T[] | undefined {
+    const elements = this.get(...path)._values();
+    if (!elements) return undefined;
+    const result: T[] = [];
+    for (const element of elements) {
+      const value = leaf(element);
+      if (value === undefined) return undefined;
+      result.push(value);
     }
     return result;
   }
@@ -268,7 +237,6 @@ export abstract class Mot {
  */
 export class MotValue<M extends Mot = Mot> extends Mot {
   readonly exists: boolean;
-  readonly isRef = false;
   protected readonly _val: MotResolvedValue<M>;
   protected readonly _props: Map<string, M>;
 
@@ -296,7 +264,8 @@ export class MotValue<M extends Mot = Mot> extends Mot {
   }
 
   protected _date() {
-    return this._val?.type === "date" ? this._val.value : undefined;
+    // A new Date each time: a caller may change the one it was given.
+    return this._val?.type === "date" ? new Date(this._val.value.getTime()) : undefined;
   }
 
   protected _values() {
@@ -320,9 +289,7 @@ export class MotValue<M extends Mot = Mot> extends Mot {
     let current: Mot = this;
     for (const seg of path) {
       if (typeof seg === "number") {
-        const arr = current.values();
-        if (!arr || !Number.isInteger(seg) || seg < 0 || seg >= arr.length) return undefinedMot;
-        current = arr[seg];
+        current = Mot.elementAt(current, seg) ?? undefinedMot;
       } else if (current === this) {
         current = this._props.get(seg) ?? undefinedMot;
       } else {
@@ -331,39 +298,6 @@ export class MotValue<M extends Mot = Mot> extends Mot {
       if (!current.exists) return undefinedMot;
     }
     return current;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Reference node (delegates all reads to resolved target)
-// ---------------------------------------------------------------------------
-
-class MotRef extends Mot {
-  readonly exists = true;
-  readonly isRef = true;
-  private readonly _target: Mot;
-
-  // The default reference Mot is a transparent delegate: it forwards every read
-  // to the resolved target and does not retain the ref structure. A factory that
-  // needs to preserve linkUps/linkTo (e.g. for serialization) keeps `ref` itself.
-  constructor(_ref: MotRefData, target: Mot) {
-    super();
-    this._target = target;
-  }
-
-  // Leaf methods delegate through public API (no protected access issues)
-  protected _text() { return this._target.text(); }
-  protected _numeric() { return this._target.numeric(); }
-  protected _boolean() { return this._target.boolean(); }
-  protected _date() { return this._target.date(); }
-  protected _values() { return this._target.values(); }
-  protected _valueType() { return this._target.valueType(); }
-
-  get keys() { return this._target.keys; }
-  get entries() { return this._target.entries; }
-
-  get(...path: MotPath): Mot {
-    return this._target.get(...path);
   }
 }
 
@@ -379,7 +313,6 @@ const EMPTY_ITER: Iterable<never> = {
 
 class MotUndefined extends Mot {
   readonly exists = false;
-  readonly isRef = false;
 
   protected _text() { return undefined; }
   protected _numeric() { return undefined; }
@@ -400,12 +333,10 @@ const undefinedMot: Mot = new MotUndefined();
 // Default factory
 // ---------------------------------------------------------------------------
 
-const defaultFactory: MotFactory = {
+/** Builds the plain `Mot` that `getMot` returns when it is given no factory. */
+export const defaultFactory: MotFactory = {
   createMot(value: MotResolvedValue, properties: Map<string, Mot>): Mot {
     return new MotValue(value, properties);
-  },
-  createRefMot(ref: MotRefData, target: Mot): Mot {
-    return new MotRef(ref, target);
   },
   undefinedMot,
 };
@@ -414,104 +345,22 @@ const defaultFactory: MotFactory = {
 // buildMot — resolves the parse tree into a Mot tree
 // ---------------------------------------------------------------------------
 
-// Navigate a ref to its final concrete MOTLYDataNode target.
-// Returns undefined if the ref can't be resolved (missing path, cycle, etc.)
-function navigateRef(
-  ref: MOTLYRef,
-  root: MOTLYDataNode,
-  ancestors: MOTLYDataNode[],
-  visiting: Set<MOTLYNode>,
-): { target: MOTLYDataNode; ancestors: MOTLYDataNode[] } | undefined {
-  let start: MOTLYDataNode;
-  let startAncestors: MOTLYDataNode[];
-  if (ref.linkUps === 0) {
-    start = root;
-    startAncestors = [];
-  } else {
-    const idx = ancestors.length - ref.linkUps;
-    if (idx < 0 || idx >= ancestors.length) return undefined;
-    start = ancestors[idx];
-    startAncestors = ancestors.slice(0, idx);
-  }
-
-  let current: MOTLYNode = start;
-  let navAncestors = startAncestors;
-  let parent: MOTLYDataNode = start;
-
-  for (let i = 0; i < ref.linkTo.length; i++) {
-    // If we hit a ref mid-navigation, follow it
-    if (isRef(current)) {
-      if (visiting.has(current)) return undefined;
-      visiting.add(current);
-      const resolved = navigateRef(current, root, navAncestors, visiting);
-      visiting.delete(current);
-      if (!resolved) return undefined;
-      current = resolved.target;
-      navAncestors = resolved.ancestors;
-      parent = current;
-      i--;
-      continue;
-    }
-    const node: MOTLYDataNode = current;
-    const seg = ref.linkTo[i];
-    if (typeof seg === "string") {
-      const child = getProperty(node.properties, seg);
-      if (child === undefined) return undefined;
-      if (i > 0) navAncestors = [...navAncestors, parent];
-      parent = node;
-      current = child;
-    } else {
-      if (!node.eq || !Array.isArray(node.eq)) return undefined;
-      if (seg >= node.eq.length) return undefined;
-      if (i > 0) navAncestors = [...navAncestors, parent];
-      parent = node;
-      current = node.eq[seg];
-    }
-  }
-
-  // Final target might itself be a ref — follow it
-  if (isRef(current)) {
-    if (visiting.has(current)) return undefined;
-    visiting.add(current);
-    const resolved = navigateRef(current, root, navAncestors, visiting);
-    visiting.delete(current);
-    return resolved;
-  }
-
-  return { target: current, ancestors: navAncestors };
-}
-
-export function buildMot<M extends Mot = Mot>(root: MOTLYDataNode, options?: GetMotOptions<M>): M {
-  const env = options?.env;
-  // The default factory builds base Mots. A caller asking for a custom M must
-  // supply a matching factory — the type system can't tie "custom M" to "factory
-  // supplied", so this fallback is the one place the default is widened to M.
-  const factory: MotFactory<M> = options?.factory ?? (defaultFactory as MotFactory<M>);
+export function buildMot<M extends Mot>(
+  root: MOTLYNode,
+  factory: MotFactory<M>,
+  env?: Record<string, string | undefined>,
+): M {
   const undef = factory.undefinedMot;
-  const cache = new Map<MOTLYDataNode, M>();
 
-  // ancestors does NOT include `node` — it's the chain above.
-  // Matches the convention in validate.ts.
-  function resolveNode(
-    node: MOTLYDataNode,
-    root: MOTLYDataNode,
-    ancestors: MOTLYDataNode[],
-  ): M {
+  function resolveNode(node: MOTLYNode): M {
     if (node.deleted) return undef;
-    if (cache.has(node)) return cache.get(node)!;
 
     const properties = new Map<string, M>();
-    // For eq resolution, array elements are children of node, so push node
-    const resolvedValue = resolveEq(node.eq, root, ancestors, node);
-
-    const mot = factory.createMot(resolvedValue, properties);
-    cache.set(node, mot);
+    const mot = factory.createMot(resolveEq(node.eq), properties);
 
     if (node.properties) {
-      for (const [key, pv] of Object.entries(node.properties)) {
-        // Refs in properties see `ancestors` (not including node).
-        // Child nodes get [...ancestors, node].
-        const childMot = resolveMotlyNode(pv, root, ancestors, node);
+      for (const [key, child] of Object.entries(node.properties)) {
+        const childMot = resolveNode(child);
         if (childMot.exists) {
           properties.set(key, childMot);
         }
@@ -521,36 +370,7 @@ export function buildMot<M extends Mot = Mot>(root: MOTLYDataNode, options?: Get
     return mot;
   }
 
-  // ancestors = chain above parentNode (not including parentNode).
-  // parentNode = the node that owns this property.
-  function resolveMotlyNode(
-    pv: MOTLYNode,
-    root: MOTLYDataNode,
-    ancestors: MOTLYDataNode[],
-    parentNode: MOTLYDataNode,
-  ): M {
-    if (isRef(pv)) {
-      // Refs resolve relative to ancestors (not including parentNode)
-      const visiting = new Set<MOTLYNode>();
-      visiting.add(pv);
-      const nav = navigateRef(pv, root, ancestors, visiting);
-      if (!nav) return undef;
-      if (nav.target.deleted) return undef;
-      const targetMot = resolveNode(nav.target, root, nav.ancestors);
-      return factory.createRefMot(pv, targetMot);
-    }
-    const node = pv;
-    if (node.deleted) return undef;
-    // Child nodes get parentNode pushed onto ancestors
-    return resolveNode(node, root, [...ancestors, parentNode]);
-  }
-
-  function resolveEq(
-    eq: MOTLYValue | undefined,
-    root: MOTLYDataNode,
-    ancestors: MOTLYDataNode[],
-    parentNode: MOTLYDataNode,
-  ): MotResolvedValue<M> {
+  function resolveEq(eq: MOTLYValue | undefined): MotResolvedValue<M> {
     if (eq === undefined) return undefined;
     if (isEnvRef(eq)) {
       const val = getProperty(env, eq.env);
@@ -558,22 +378,14 @@ export function buildMot<M extends Mot = Mot>(root: MOTLYDataNode, options?: Get
       return { type: "string", value: val };
     }
     if (Array.isArray(eq)) {
-      // Array elements are children of parentNode.
-      // Push parentNode onto ancestors, matching validate.ts convention.
-      const arrAncestors = [...ancestors, parentNode];
-      const elements: M[] = [];
-      for (const elem of eq) {
-        elements.push(resolveMotlyNode(elem, root, arrAncestors, parentNode));
-      }
-      return { type: "array", value: elements };
+      return { type: "array", value: eq.map(resolveNode) };
     }
     if (typeof eq === "string") return { type: "string", value: eq };
     if (typeof eq === "number") return { type: "number", value: eq };
     if (typeof eq === "boolean") return { type: "boolean", value: eq };
-    if (eq instanceof Date) return { type: "date", value: eq };
+    if (eq instanceof Date) return { type: "date", value: new Date(eq.getTime()) };
     return undefined;
   }
 
-  // Initial call: root is in its own ancestor chain (matches validate.ts)
-  return resolveNode(root, root, [root]);
+  return resolveNode(root);
 }

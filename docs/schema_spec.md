@@ -1,14 +1,10 @@
-# MOTLY Schema Language Specification — Iteration 2
-
-This is the second iteration of the schema language. The first used lowercase keywords (`Required`, `Optional`, `Types`) and ad-hoc features (`eq`, `matches`, `oneOf`). This version is more robust, better tested, and has a self-validating meta-schema. It will probably change again.
-
-The TypeScript validator implements this spec fully (118 test fixtures). The Rust validator is not yet updated. The meta-schema (`motly_schema.motly`) validates against itself.
+# MOTLY Schema Language Specification
 
 ## Overview
 
 The MOTLY schema language is a DSL written in MOTLY for describing the expected structure of MOTLY documents. MOTLY provides the fixed lexer (strings, numbers, booleans, dates, flags, nodes with values, nodes with properties, arrays); the schema language provides the grammar for a specific document type.
 
-A schema file is itself a valid MOTLY document. The meta-schema (the schema that validates schema files) is written in the schema language, serving as the self-description litmus test.
+A schema file is itself a valid MOTLY document. The meta-schema, [`docs/motly_schema.motly`](motly_schema.motly), is the schema that validates schema files. It is written in the schema language and validates against itself.
 
 ## Design Principles
 
@@ -36,7 +32,7 @@ The fundamental unit of the schema language is the **constraint node** — a typ
 
 Inside `REQUIRED` and `OPTIONAL`, every entry is:
 
-```
+```motly
 property_name = type_name
 ```
 
@@ -57,7 +53,7 @@ These are the same construct — one references a named type, the other defines 
 
 A schema file's root is an anonymous constraint node describing the target document's root, with the addition of `TYPES` which is only allowed at root level:
 
-```
+```motly
 TYPES {
   # Named type definitions
 }
@@ -76,7 +72,7 @@ All top-level directives are optional. A minimal schema could be just `ADDITIONA
 
 The validator pre-loads these type definitions into the `TYPES` namespace before reading the schema file. They are ordinary type definitions, not language keywords:
 
-```
+```motly
 # Value-slot types — these constrain the value slot
 string  { VALUE = string }
 number  { VALUE = number }
@@ -94,7 +90,7 @@ The five value-slot primitives (`string`, `number`, `integer`, `boolean`, `date`
 
 A schema file can reference pre-loaded types exactly like user-defined types:
 
-```
+```motly
 REQUIRED {
   name = string       # pre-loaded type
   port = number       # pre-loaded type
@@ -109,7 +105,7 @@ REQUIRED {
 
 ### String VALUE
 
-```
+```motly
 VALUE = string
 VALUE = string { ENUM = [red, green, blue] }
 VALUE = string { MATCHES = "^[a-z][a-z0-9-]*$" }
@@ -118,9 +114,13 @@ VALUE = string { MIN_LENGTH = 1  MAX_LENGTH = 255 }
 
 Available refinements: `ENUM` (`"string[]"`), `MATCHES` (string), `MIN_LENGTH` (integer), `MAX_LENGTH` (integer).
 
+A `MATCHES` pattern is a regular expression without back-references (`\1`, `\k<name>`) or look-around (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`). A pattern that uses either is an invalid schema. Such a pattern can be matched in time proportional to the length of the string, and an implementation is meant to match it that way. The pattern matches anywhere in the string unless it is anchored with `^` and `$`.
+
+The exact set of things a pattern may contain (character classes, escapes, flags) is not yet designed. The examples in this document stay inside what every regular expression engine agrees on.
+
 ### Number/Integer VALUE
 
-```
+```motly
 VALUE = number
 VALUE = integer
 VALUE = number { MIN = 0  MAX = 65535 }
@@ -132,16 +132,16 @@ Available refinements: `ENUM` (`"number[]"`), `MIN` (number), `MAX` (number).
 
 ### Boolean VALUE
 
-```
+```motly
 VALUE = boolean
 VALUE = boolean { ENUM = [@true] }
 ```
 
-Available refinements: `ENUM` (`"boolean[]"`). Rarely needed since boolean has only two values.
+Available refinements: `ENUM` (`"boolean[]"`).
 
 ### Date VALUE
 
-```
+```motly
 VALUE = date
 VALUE = date { ENUM = [@2024-01-01, @2024-07-01] }
 ```
@@ -153,7 +153,7 @@ Available refinements: `ENUM` (`"date[]"`).
 | Refinement | Applies to | Type of refinement value | Purpose |
 |------------|-----------|--------------------------|---------|
 | `ENUM` | string, number, integer, boolean, date | Array of matching type | Allowed literal values |
-| `MATCHES` | string only | string | Regex pattern |
+| `MATCHES` | string only | string | Regular expression, without back-references or look-around |
 | `MIN` | number, integer only | number | Minimum value (inclusive) |
 | `MAX` | number, integer only | number | Maximum value (inclusive) |
 | `MIN_LENGTH` | string only | integer | Minimum string length |
@@ -165,7 +165,7 @@ Applying a refinement to the wrong type is a schema validation error (e.g., `VAL
 
 Named type definitions for reuse. The namespace is flat — all types are defined at root level. Nested `TYPES` blocks are not supported.
 
-```
+```motly
 TYPES {
   # Value refinement type
   Email {
@@ -215,7 +215,7 @@ User-defined type names cannot shadow pre-loaded type names (`string`, `number`,
 
 A union says the node can match one of several named types. `ONEOF` is a constraint-node-level directive (sibling of `VALUE`, `REQUIRED`, `OPTIONAL`).
 
-```
+```motly
 TYPES {
   # Shorthand — brackets at the TYPES level always mean union
   Auth = [TokenAuth, UsernamePasswordAuth]
@@ -236,25 +236,25 @@ These are different concepts at different levels:
 - **ENUM** is a value refinement inside `VALUE`. It constrains which literal values are allowed in the value slot. It answers: "which specific values are legal here?"
 - **ONEOF** is a structural directive at the constraint-node level. It says the node can take one of several shapes. It answers: "which types can this node be?"
 
-Brackets inside `VALUE { ENUM = [...] }` are always literal values. Brackets at the `TYPES` definition level (or in `ONEOF = [...]`) are always type names. No ambiguity.
+Brackets inside `VALUE { ENUM = [...] }` are always literal values. Brackets at the `TYPES` definition level (or in `ONEOF = [...]`) are always type names.
 
 ## ADDITIONAL
 
 Controls handling of properties not listed in `REQUIRED` or `OPTIONAL`. Takes a type reference or a keyword:
 
-```
+```motly
 ADDITIONAL = reject          # reject unknown properties (default when absent)
 ADDITIONAL = accept          # allow unknown properties without validation
 ADDITIONAL = string          # unknown properties must have string values
 ADDITIONAL = ServerConfig    # unknown properties must conform to ServerConfig
-ADDITIONAL = PropertyDef     # in the meta-schema: unlisted props are property defs
+ADDITIONAL = PropertyDef     # in docs/motly_schema.motly: unlisted props are property defs
 ```
 
 When `ADDITIONAL` is absent, unknown properties are rejected.
 
 `ADDITIONAL` can also be an inline type definition:
 
-```
+```motly
 ADDITIONAL {
   VALUE = string
   OPTIONAL {
@@ -267,7 +267,7 @@ ADDITIONAL {
 
 Append `[]` to any type name, quoted to prevent bracket parsing:
 
-```
+```motly
 tags = "string[]"
 ports = "number[]"
 items = "ServerConfig[]"
@@ -284,7 +284,7 @@ Properties inside `REQUIRED` and `OPTIONAL` can carry metadata directives. These
 
 Mutual exclusion — at most one property from a named group can be present:
 
-```
+```motly
 OPTIONAL {
   number = NumberFormat { EXCLUSIVE = format_group }
   currency = CurrencyFormat { EXCLUSIVE = format_group }
@@ -295,7 +295,7 @@ OPTIONAL {
 
 A property can belong to multiple exclusion groups using an array:
 
-```
+```motly
 OPTIONAL {
   viz = VizType { EXCLUSIVE = renderer }
   bar_chart = flag { EXCLUSIVE = [renderer, legacy] }
@@ -303,13 +303,11 @@ OPTIONAL {
 }
 ```
 
-The exclusion is symmetric by definition — all members of a group are mutually exclusive with each other.
-
 ### REQUIRES
 
 Dependency — if this property is present, the listed siblings must also be present:
 
-```
+```motly
 OPTIONAL {
   comparison_field = string
   comparison_label = string { REQUIRES = [comparison_field] }
@@ -322,7 +320,7 @@ Named properties in the `REQUIRES` list must be defined in the same `REQUIRED` o
 
 Default value for a property. Only valid inside `OPTIONAL` (required properties don't need defaults). Important for the ORM/DOM API use case:
 
-```
+```motly
 OPTIONAL {
   timeout = number { DEFAULT = 30 }
   ssl = boolean { DEFAULT = @false }
@@ -336,7 +334,7 @@ The default value must be valid according to the property's type.
 
 Human-readable documentation. Drives IDE tooltips, hover docs, and generated documentation:
 
-```
+```motly
 REQUIRED {
   host = string { DESCRIPTION = "Hostname or IP address of the server" }
   port = number { DESCRIPTION = "TCP port number (1-65535)" }
@@ -358,7 +356,7 @@ TYPES {
 
 Marks a property as still accepted but discouraged. Can be bare (flag-like presence) or carry a message:
 
-```
+```motly
 OPTIONAL {
   bar_chart = flag { DEPRECATED = "Use viz = bar instead" }
   line_chart = flag { DEPRECATED = "Use viz = line instead" }
@@ -372,8 +370,8 @@ The validator should produce a warning (not an error) for deprecated properties.
 
 A MOTLY file can declare its schema on the first line:
 
-```
-#! schema=app-config url="./schemas/app.motly"
+```motly
+#! schema="app-config" url="./schemas/app.motly"
 ```
 
 The `#!` line is a comment. By convention, tools strip the `#!` prefix and parse the remainder as MOTLY to extract:
@@ -389,7 +387,7 @@ Validation errors should include:
 
 | Field | Description |
 |-------|-------------|
-| Path | Dot-separated path to the offending node (e.g., `server.port`) |
+| Path | The property names from the root to the offending node, as an array of strings (e.g., `["server", "port"]`) |
 | Code | Machine-readable error code |
 | Message | Human-readable description |
 
@@ -407,6 +405,7 @@ Validation errors should include:
 | `exclusive-violation` | Multiple properties from same EXCLUSIVE group present |
 | `requires-violation` | Property present but required sibling(s) missing |
 | `invalid-schema` | The schema itself is invalid |
+| `tree-too-deep` | Tree nested deeper than validation follows (only a tree built by hand; a document nests at most 100 deep) |
 
 Deprecated properties produce warnings, not errors.
 
@@ -414,8 +413,8 @@ Deprecated properties produce warnings, not errors.
 
 ### Schema (`app-schema.motly`)
 
-```
-#! schema=motly-schema
+```motly
+#! schema="motly-schema"
 
 TYPES {
   LogLevel {
@@ -457,8 +456,8 @@ OPTIONAL {
 
 ### Valid Configuration (`app.motly`)
 
-```
-#! schema=app-config url="./app-schema.motly"
+```motly
+#! schema="app-config" url="./app-schema.motly"
 
 app {
   name = "My Application"
@@ -478,7 +477,7 @@ logLevel = info
 
 ### Invalid Configuration and Errors
 
-```
+```motly
 app {
   name = "My Application"
   # missing required: version
@@ -495,12 +494,14 @@ logLevel = trace
 
 | Error | Path | Code |
 |-------|------|------|
-| Missing required property "version" | `app.version` | `missing-required` |
-| Expected integer, got string | `server.port` | `wrong-type` |
-| Unknown property | `unknown_prop` | `unknown-property` |
-| Value "trace" not in enum [debug, info, warn, error] | `logLevel` | `invalid-enum-value` |
+| Missing required property "version" | `["app", "version"]` | `missing-required` |
+| Expected integer, got string | `["server", "port"]` | `wrong-type` |
+| Unknown property | `["unknown_prop"]` | `unknown-property` |
+| Value "trace" not in enum [debug, info, warn, error] | `["logLevel"]` | `invalid-enum-value` |
 
 ## Open Design Questions
+
+The Rust validator does not implement this specification.
 
 ### 1. Imports
 

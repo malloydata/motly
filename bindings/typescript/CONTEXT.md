@@ -7,14 +7,15 @@ bindings/typescript/
   interface/         — shared MOTLY tree types (single source of truth)
   parser/            — pure TS parser, published as @malloydata/motly-ts-parser
   parser/grammar/    — source.motly TextMate grammar (shipped with the package; see grammar/README.md)
-  wasm/              — (future) Rust/WASM parser, same API surface
 ```
 
 ## How Shared Types Work
 
 The `interface/` directory contains the canonical TypeScript type definitions
-for the MOTLY tree format: `MOTLYValue`, `MOTLYNode`, `MOTLYError`, etc.
-These types define the wire format that all implementations must produce.
+for the MOTLY tree format (`MOTLYValue`, `MOTLYNode`, `MOTLYError`, etc.) and
+the few functions that go with them (`emptyProperties`, `getProperty`,
+`isEnvRef`, `isMotlyError`). The types are the tree and error shapes every
+TypeScript implementation must produce.
 
 **`interface/` is never published to npm.** Instead, each implementation
 package compiles the interface source directly into its own build output
@@ -40,25 +41,13 @@ parser/build/
 The published tarball is completely self-contained — no external dependency
 on a shared types package.
 
-## Why Not a Separate Published Interface Package?
-
-We want multiple implementation packages (`motly-ts-parser`, future
-`motly-ts-wasm`) to export the same types. The obvious approach — publish
-`@malloydata/motly-ts-interface` as its own npm package — creates an
-operational burden: you must coordinate publishing the interface before
-any implementation that depends on it, the interface rarely changes but
-you still need a publish pipeline for it, and `file:` path references
-in `devDependencies` break at publish time.
-
-The current approach avoids all of this. Each implementation compiles the
-types into its own output. TypeScript's structural type system means that
-`MOTLYValue` from the parser package and `MOTLYValue` from the WASM package
-are fully interchangeable — a consumer can swap implementations by changing
-one import path.
+Every implementation package exports structurally identical types this way, so a
+consumer can switch packages by changing one import path.
 
 ## Adding a New Implementation
 
-To add a new implementation (e.g., `wasm/`):
+To add a new implementation (e.g., `wasm/`, the planned Rust/WASM package
+described in `VISION.md`):
 
 1. Create `wasm/tsconfig.json` with `rootDir: ".."` and include
    `"../interface/src/**/*"`.
@@ -69,3 +58,20 @@ To add a new implementation (e.g., `wasm/`):
    the implementation code.
 
 No changes to `interface/` or `parser/` are needed.
+
+## Property bags
+
+Build every property bag with `emptyProperties()` and read one by name with
+`getProperty()`, both in `interface/src/types.ts`. Bags keyed by user names that never
+leave the package (the validator's `TYPES` table and its `EXCLUSIVE` groups) are `Map`s.
+
+`getValue()` returns these bags to the caller, so `tree.properties` has no prototype:
+`Object.keys`, `in`, spread, and `JSON.stringify` behave normally, but
+`tree.properties.hasOwnProperty(k)` throws. Rust is unaffected — `BTreeMap` has no
+inherited names.
+
+## Testing the package from another project
+
+A `file:` dependency in the other project's `package.json` creates a symlink. Babel
+resolves the real path and processes files it should not, which fails with
+`@babel/runtime` errors. Install the tarball from `npm run pack` instead.

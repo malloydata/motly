@@ -136,6 +136,19 @@ echo "  Building TS interface..."
 echo "  Running TS parser tests..."
 (cd "$REPO_ROOT/bindings/typescript/parser" && npm test --silent) || abort "TS parser tests."
 
+# The differential checks read the TypeScript build the tests just made, and the
+# Rust harness built here. Each exits non-zero on any disagreement.
+echo "  Building the Rust fuzz harness..."
+(cd "$REPO_ROOT" && cargo build --example fuzz-harness --quiet) || abort "Rust fuzz harness build."
+
+echo "  Comparing the implementations on random documents..."
+(cd "$REPO_ROOT" && node fuzz/run.js 1 10000 >/dev/null) \
+  || abort "The implementations disagree: run 'node fuzz/run.js 1 10000' to see where."
+
+echo "  Comparing the grammar with both parsers..."
+(cd "$REPO_ROOT" && node fuzz/grammar-check.js 1 20000 >/dev/null) \
+  || abort "The grammar and the parsers disagree: run 'node fuzz/grammar-check.js 1 20000' to see where."
+
 echo "  All tests passed"
 echo ""
 

@@ -11,20 +11,34 @@ export interface Span {
   end: Position;
 }
 
+/**
+ * No node may be deeper than this (the root is at depth 0), and no syntax may
+ * nest `{ ... }` blocks and `[ ... ]` arrays deeper than this.
+ */
+export const MAX_DEPTH = 100;
+
+/** A `$`-reference: `ups` counts the `^`s (0 for an absolute reference). */
+export interface Reference {
+  kind: "reference";
+  ups: number;
+  path: RefPathSegment[];
+}
+
 /** A scalar or reference value. */
 export type ScalarValue =
   | { kind: "string"; value: string }
   | { kind: "number"; value: number }
   | { kind: "boolean"; value: boolean }
-  | { kind: "date"; value: string }
-  | { kind: "reference"; ups: number; path: RefPathSegment[] }
+  // `time` is milliseconds since the epoch, as `Date.prototype.getTime` gives it.
+  | { kind: "date"; time: number }
+  | Reference
   | { kind: "none" }
   | { kind: "env"; name: string };
 
-/** A segment in a reference path: either a named property or an array index. */
+/** A segment in a reference path: a named property, or an array index as written and as a number. */
 export type RefPathSegment =
   | { kind: "name"; name: string }
-  | { kind: "index"; index: number };
+  | { kind: "index"; index: number; written: string };
 
 /** A value that can be assigned with `=`. */
 export type TagValue =
@@ -72,4 +86,5 @@ export type Statement =
       deleted: boolean;
       span: Span;
     }
-  | { kind: "clearAll"; span: Span };
+  | { kind: "clearAll"; span: Span }
+  | { kind: "include"; ref: Reference; span: Span };

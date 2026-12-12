@@ -45,18 +45,19 @@ const session = new MOTLYSession(options?: MOTLYSessionOptions);
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `disableReferences` | `boolean` | `false` | When `true`, `$`-references (e.g. `name = $other`) produce a `ref-not-allowed` error. Clone syntax (`:= $ref`) is always allowed since it deep-copies without creating circular structures. |
+| `disableReferences` | `boolean` | `false` | When `true`, every use of a `$`-reference (`x = $y`, `x := $y`, an include `$y`, an array element `$y`) is the error `ref-not-allowed`, and nothing is copied: the statement has no effect, and an array element becomes an empty node. |
+| `copyLimit` | `number` | `100000` | How much the session's copies may read, across all its `parse()` calls: 1 for each node copied and each deleted marker passed over, plus the UTF-8 bytes of every property name, string value and env name copied. The first copy that does not fit in what is left is the error `copy-limit-exceeded`, has no effect, and uses the rest of the limit up. Must be a non-negative integer: anything else makes the constructor throw a `RangeError`. |
 
 ```ts
-// For consumers that cannot handle MOTLYRef link nodes (e.g. Malloy):
+// Input that must not use references at all:
 const session = new MOTLYSession({ disableReferences: true });
 ```
 
 ### `parse(source: string): MOTLYParseResult`
 
-Parse MOTLY source and accumulate statements. Multiple calls accumulate — later statements merge with or override earlier ones. Semantic errors are deferred to `finish()`.
+Parse MOTLY source and accumulate statements. Multiple calls accumulate: `finish()` runs all their statements in the order they were parsed, so later statements merge with or override earlier ones, and a reference in a later parse can name what an earlier one wrote. Semantic errors are deferred to `finish()`.
 
-Returns a `MOTLYParseResult` containing the assigned `parseId` and any syntax errors.
+Returns a `MOTLYParseResult` containing the assigned `parseId` and any syntax errors (including `nesting-too-deep` for brackets nested more than 100 deep). A parse with a syntax error contributes no statements.
 
 ```ts
 const session = new MOTLYSession();
@@ -66,34 +67,34 @@ let { errors } = session.parse("server { host = localhost }");
 
 ### `finish(): MOTLYResult`
 
-Interpret all accumulated statements, resolve references, and return an immutable `MOTLYResult`. The session is spent after this call — create a new session to start over.
+Run all accumulated statements, in the order they were parsed, and return an immutable `MOTLYResult`. The session is spent after this call — create a new session to start over.
 
 ```ts
 const result = session.finish();
 if (result.errors.length > 0) {
-  // handle interpretation/reference errors
+  // handle interpretation errors
 }
 ```
 
 ### `dispose(): void`
 
-Mark the session as disposed. After calling `dispose()`, all other methods throw. `dispose()` itself is idempotent. For the pure TS implementation this is a no-op (no native resources to free), but calling it enables consistent lifecycle management across backends.
+Mark the session dead: after `dispose()`, every other method throws; calling it again does nothing. The pure TypeScript implementation has no native resources to free.
 
 ## MOTLYResult
 
-Immutable result from `MOTLYSession.finish()`. All interpretation and reference resolution has already happened.
+Immutable result from `MOTLYSession.finish()`. Interpretation has already happened.
 
 ### `errors: MOTLYError[]`
 
-Interpretation and reference validation errors.
+Errors from running the statements, in the order the statements ran. The codes are `unresolved-reference`, `reference-has-no-value`, `reference-has-no-properties`, `ref-not-allowed`, `copy-limit-exceeded`, `nesting-too-deep`. Each is positioned at the statement, array element or include that caused it. A refused statement had no effect; a refused array element is an empty node. Syntax errors are returned by `parse()`, not here. Each read returns a fresh array of fresh error objects, so changing one changes nothing in the result.
 
-### `getValue(): MOTLYDataNode`
+### `getValue(): MOTLYNode`
 
-Return a deep clone of the raw, unresolved parse tree. This is the low-level representation with refs, env refs, and deleted nodes still present. Most consumers should use `getMot()` instead.
+Return a deep copy of the interpreted tree, new on every call. This is the low-level representation: env refs are unresolved, deleted markers (`deleted: true`) are still present, and nodes below the root carry their `location`. It contains no references; each was copied when its statement ran. Most consumers should use `getMot()` instead.
 
-### `getMot<M extends Mot = Mot>(options?: GetMotOptions<M>): M`
+### `getMot(options?): Mot` and `getMot<M>(options): M`
 
-Return a resolved `Mot` view of the tree. All references followed, environment variables substituted, deletions consumed.
+Return a resolved `Mot` view of the tree: environment variables substituted, deleted markers left out. A deleted marker does not appear in `keys` or `entries`, and `get()` returns the Undefined Mot for it.
 
 ```ts
 const config = result.getMot({
@@ -101,11 +102,20 @@ const config = result.getMot({
 });
 ```
 
-The `env` option provides values for `@env.NAME` references. Missing env vars produce nodes with no value.
+The options are `GetMotOptions`:
 
-Pass a `MotFactory` via `options.factory` to control what objects are created (e.g., Tags with read tracking). Without a factory, returns plain Mot instances. See [MotFactory](#motfactory) for details.
+```ts
+interface GetMotOptions<M extends Mot = Mot> {
+  env?: Record<string, string | undefined>;  // values for `@env.NAME` references
+  factory?: MotFactory<M>;                    // see MotFactory
+}
+```
 
-`getMot()` is forgiving — it always succeeds. Unresolved references produce the Undefined Mot at that position. To detect problems, check `result.errors` before calling `getMot()`.
+An env reference becomes the string from `env`. A missing env var produces a node with no value.
+
+Pass a `MotFactory` via `options.factory` to control what objects are created (e.g., Tags with read tracking); the result then has the factory's type. Without a factory, `getMot` returns plain `Mot` instances, and asking for another type without a factory to build it does not compile. See [MotFactory](#motfactory) for details.
+
+`getMot()` always succeeds. A statement refused with an error left the tree as it was, so whatever it would have written is simply absent. To detect problems, check `result.errors` before calling `getMot()`.
 
 ## MOTLYSchema
 
@@ -132,7 +142,7 @@ const { schema, errors } = MOTLYSchema.parse(`
 
 Schemas always have references disabled — they use `TYPES` for reuse, not `$`-references.
 
-### `validate(tree: MOTLYDataNode): MOTLYSchemaError[]`
+### `validate(tree: MOTLYNode): MOTLYSchemaError[]`
 
 Validate a data tree against this schema.
 
@@ -143,7 +153,7 @@ for (const err of schemaErrors) {
 }
 ```
 
-Error codes: `missing-required`, `wrong-type`, `unknown-property`, `invalid-schema`, `invalid-enum-value`, `pattern-mismatch`, `ref-not-allowed`.
+Error codes: `missing-required`, `wrong-type`, `unknown-property`, `invalid-schema`, `invalid-enum-value`, `pattern-mismatch`, `out-of-range`, `length-violation`, `exclusive-violation`, `requires-violation`, `tree-too-deep`. `tree-too-deep` means the tree is nested deeper than validation follows; a session cannot build such a tree, so it comes only from a tree built by hand.
 
 ## Mot
 
@@ -185,10 +195,6 @@ if (config.has("server", "ssl")) {
 
 `true` for any real node (including flags with no value). `false` only for the Undefined Mot.
 
-#### `isRef: boolean`
-
-`true` if this Mot is a reference that delegates reads to a resolved target. `false` for concrete nodes and the Undefined Mot.
-
 ### Value Type
 
 #### `valueType(...path: MotPath): "string" | "number" | "boolean" | "date" | "array" | undefined`
@@ -211,6 +217,8 @@ Each returns the value if it matches the requested type, `undefined` otherwise. 
 | `numeric(...path)` | `number \| undefined` |
 | `boolean(...path)` | `boolean \| undefined` |
 | `date(...path)` | `Date \| undefined` |
+
+`date()` and `dates()` return a new `Date` on every call, so changing one never changes what the `Mot` returns next.
 
 ```ts
 // Explicit navigation + accessor
@@ -301,28 +309,58 @@ The `MotFactory` interface lets you control what objects `getMot()` creates. Thi
 ```ts
 interface MotFactory<M extends Mot = Mot> {
   createMot(value: MotResolvedValue<M>, properties: Map<string, M>): M;
-  createRefMot(ref: MotRefData, target: M): M;
   undefinedMot: M;
 }
+
+type MotResolvedValue<M extends Mot = Mot> =
+  | { type: "string"; value: string }
+  | { type: "number"; value: number }
+  | { type: "boolean"; value: boolean }
+  | { type: "date"; value: Date }
+  | { type: "array"; value: M[] }
+  | undefined;                            // the node has no value
 ```
 
-The factory's `createMot` receives a resolved value and a mutable properties `Map`. The Map is empty at creation time and populated afterward — implementations must read from it lazily (not copy at construction time).
-
-The factory's `createRefMot` is called for `$`-reference nodes. The `ref` argument contains the reference data (`linkUps` and `linkTo`); the `target` is the resolved Mot. The factory can wrap the target in a delegate (to preserve reference structure for serialization), return the target directly (to flatten refs), or return `undefinedMot` (to exclude refs from the tree).
+The factory's `createMot` receives a resolved value and a mutable properties `Map`. The Map is empty at creation time and populated afterward — implementations must read from it lazily (not copy at construction time). `MotValue`, the concrete `Mot` class `getMot()` builds by default, is exported so a custom implementation can extend it.
 
 ```ts
 const mot = result.getMot({ factory: myFactory });
 ```
 
-## References and Environment Variables
+## Tree Types
 
-References and env refs are resolved before the `Mot` is returned. The consumer never sees them.
+`getValue()` returns a `MOTLYNode`. Property values and array elements are `MOTLYNode`s too.
 
-- **Unresolved references** (target doesn't exist, or `^` escapes root) produce the Undefined Mot.
-- **Circular references** with a concrete backing node work — `Mot` instances are shared. Pure cycles with no backing node produce Undefined Mots.
-- **Environment references** are substituted from the `env` map passed to `getMot()`. Missing env vars produce a node with no value (flag).
+```ts
+interface MOTLYNode {
+  eq?: MOTLYValue;                          // the value slot
+  properties?: Record<string, MOTLYNode>;   // named children
+  deleted?: boolean;                        // a deleted marker left by `-name`
+  location?: MOTLYLocation;                 // where the node first appeared
+}
 
-## Error Types
+type MOTLYValue = MOTLYScalar | MOTLYEnvRef | MOTLYNode[];
+type MOTLYScalar = string | number | boolean | Date;
+interface MOTLYEnvRef { env: string }       // `@env.NAME`, unresolved
+
+interface MOTLYLocation {
+  parseId: number;                          // which parse() call
+  begin: MOTLYPosition;                     // where the text that made the node starts
+  end: MOTLYPosition;                       // just past its last character
+}
+
+interface MOTLYPosition {
+  line: number;                             // 0-based
+  column: number;                           // 0-based, in UTF-16 code units
+  offset: number;                           // index into the source string, in UTF-16 code units
+}
+```
+
+A date value is a JavaScript `Date` holding the moment the literal names: its offset if it has one, UTC if it has none. To read the fields as written in UTC, use the UTC getters (`getUTCFullYear()`, `getUTCMonth()`, `getUTCDate()`, `getUTCHours()` and the rest); the local getters shift the moment by the host's time zone.
+
+Property bags have no prototype, so `tree.properties.hasOwnProperty(k)` throws. Read a bag by name with `getProperty(props, name)`. `isEnvRef(eq)` is a type guard for an env-ref value.
+
+## Result and Error Types
 
 ### `MOTLYParseResult`
 
@@ -341,10 +379,11 @@ A parse or interpretation error with source location.
 
 ```ts
 interface MOTLYError {
-  code: string;                                    // e.g. "tag-parse-syntax-error"
+  code: string;            // e.g. "tag-parse-syntax-error"
   message: string;
-  begin: { line: number; column: number; offset: number };
-  end: { line: number; column: number; offset: number };
+  parseId: number;         // which parse() call's text it is in (0 for a schema)
+  begin: MOTLYPosition;    // where the statement or element starts
+  end: MOTLYPosition;      // just past its last character
 }
 ```
 
@@ -357,20 +396,11 @@ interface MOTLYSchemaError {
   code: string;      // e.g. "missing-required", "wrong-type"
   message: string;
   path: string[];    // e.g. ["server", "port"]
+  location?: MOTLYLocation;  // source location of the offending node, if available
 }
 ```
 
-### `MOTLYValidationError`
-
-A reference validation error with path.
-
-```ts
-interface MOTLYValidationError {
-  code: string;      // e.g. "unresolved-reference"
-  message: string;
-  path: string[];
-}
-```
+`isMotlyError(e)` is a type guard for a caught value that is a `MOTLYError`.
 
 ## Complete Example
 

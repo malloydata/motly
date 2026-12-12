@@ -96,6 +96,70 @@
       ]
     },
     {
+      "name": "include $ref",
+      "code": "$defaults",
+      "expect": [
+        {
+          "text": "$",
+          "scope": "punctuation.definition.reference.motly"
+        },
+        {
+          "text": "defaults",
+          "scope": "variable.other.reference.motly"
+        }
+      ]
+    },
+    {
+      "name": "include in a block, then a statement",
+      "code": "conn { $^.base  port = 2 }",
+      "expect": [
+        {
+          "text": "^",
+          "scope": "keyword.operator.reference.motly"
+        },
+        {
+          "text": "base",
+          "scope": "variable.other.reference.motly"
+        },
+        {
+          "text": "port",
+          "scope": "entity.name.tag.motly"
+        }
+      ]
+    },
+    {
+      "name": "a flag, then an include",
+      "code": "x $y",
+      "expect": [
+        {
+          "text": "x",
+          "scope": "entity.name.tag.motly"
+        },
+        {
+          "text": "$y",
+          "scope": "variable.other.reference.motly"
+        }
+      ]
+    },
+    {
+      "name": "a value copy, then an include",
+      "code": "k = $v $y",
+      "expect": [
+        {
+          "text": "k",
+          "scope": "entity.name.tag.motly"
+        },
+        {
+          "text": "$v",
+          "scope": "variable.other.reference.motly"
+        },
+        {
+          "text": "$y",
+          "scope": "variable.other.reference.motly"
+        }
+      ]
+    },
+    {
       "name": "dotted property path",
       "code": "a.b.c = 1",
       "expect": [

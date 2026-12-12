@@ -1,32 +1,45 @@
-/** A source location attached to a node, relative to a specific parse() call. */
+/**
+ * A point in the text of one parse() call: a 0-based line, a 0-based column
+ * counted in UTF-16 code units from the start of the line, and an offset that
+ * is an index into the source string, also in UTF-16 code units.
+ */
+export interface MOTLYPosition {
+  line: number;
+  column: number;
+  offset: number;
+}
+
+/**
+ * Where the statement, array element or include that made a node is in
+ * the source, relative to a specific parse() call.
+ */
 export interface MOTLYLocation {
   /** Which parse() call produced this node (0-based, auto-incrementing per session). */
   parseId: number;
-  /** Start of the defining region (0-based line, column, and byte offset). */
-  begin: { line: number; column: number; offset: number };
-  /** End of the defining region (0-based, exclusive). */
-  end: { line: number; column: number; offset: number };
+  /** Where the defining text starts. */
+  begin: MOTLYPosition;
+  /** Just past the last character of the defining text. */
+  end: MOTLYPosition;
 }
 
 /** The result of a parse() call. */
 export interface MOTLYParseResult {
   /** The parse ID assigned to this call (for mapping locations back to sources). */
   parseId: number;
-  /** Any parse or execution errors encountered. */
+  /** Syntax errors; interpretation errors come from `finish()`. */
   errors: MOTLYError[];
 }
 
-/** A MOTLY scalar: string, number, boolean, or Date. */
+/**
+ * A MOTLY scalar: string, number, boolean, or Date.
+ *
+ * A date literal becomes the moment it names. An offset written in it is
+ * honoured, and a date or time written without one is in UTC: `@2024-01-15`
+ * is midnight UTC and `@2024-01-15T10:30` is 10:30 UTC, on every machine. To
+ * read back the fields as written in such a literal, use the UTC getters
+ * (`getUTCFullYear`, `getUTCHours` and so on), not the local ones.
+ */
 export type MOTLYScalar = string | number | boolean | Date;
-
-/** A segment in a reference path: a property name (string) or an array index (number). */
-export type MOTLYRefSegment = string | number;
-
-/** A reference to another node in the MOTLY tree (e.g. `$^.parent.name`). */
-export interface MOTLYRef {
-  linkTo: MOTLYRefSegment[];
-  linkUps: number;
-}
 
 /** An environment variable reference (e.g. `@env.API_KEY`). */
 export interface MOTLYEnvRef {
@@ -44,32 +57,32 @@ export type MOTLYValue = MOTLYScalar | MOTLYEnvRef | MOTLYNode[];
  * - `properties` — named child nodes
  * - `deleted` — true if this node was explicitly deleted with `-name`
  */
-export interface MOTLYDataNode {
+export interface MOTLYNode {
   eq?: MOTLYValue;
   properties?: Record<string, MOTLYNode>;
   deleted?: boolean;
-  /** Source location of this node's first appearance (set by the interpreter). */
+  /**
+   * Where the node was made. Set when the node is first created and kept
+   * through later writes to it, except that `:=`, a deletion, and the root of a
+   * copy (by `:=` or an array element) give the node the location of that
+   * statement or element, and a property an include creates gets the include's.
+   * Nodes inside a copy keep the locations they had.
+   */
   location?: MOTLYLocation;
 }
 
-/**
- * A node in the MOTLY tree: either a concrete data node or a link reference.
- *
- * A `MOTLYRef` means "this IS that other node" — no own value, no own properties.
- * A `MOTLYDataNode` is a full node with optional eq, properties, and deleted flag.
- */
-export type MOTLYNode = MOTLYDataNode | MOTLYRef;
-
-/** A parse error with source location span. */
+/** A syntax or interpretation error, positioned in the text of one parse() call. */
 export interface MOTLYError {
   /** Machine-readable error code (e.g. `"tag-parse-syntax-error"`). */
   code: string;
   /** Human-readable error message. */
   message: string;
-  /** Start of the offending region (0-based line, column, and byte offset). */
-  begin: { line: number; column: number; offset: number };
-  /** End of the offending region (0-based, exclusive). */
-  end: { line: number; column: number; offset: number };
+  /** Which parse() call's text the error is in (0 for a schema). */
+  parseId: number;
+  /** Where the statement, array element or include that caused it starts. */
+  begin: MOTLYPosition;
+  /** Just past its last character. */
+  end: MOTLYPosition;
 }
 
 /** An error from schema validation. */
@@ -82,23 +95,6 @@ export interface MOTLYSchemaError {
   path: string[];
   /** Source location of the offending node (if available). */
   location?: MOTLYLocation;
-}
-
-/** Format a MOTLYRef for display (e.g. `$^^.parent.name`). */
-export function formatRef(link: MOTLYRef): string {
-  let s = "$";
-  for (let i = 0; i < link.linkUps; i++) s += "^";
-  let first = true;
-  for (const seg of link.linkTo) {
-    if (typeof seg === "string") {
-      if (!first || link.linkUps > 0) s += ".";
-      s += seg;
-      first = false;
-    } else {
-      s += `[${seg}]`;
-    }
-  }
-  return s;
 }
 
 /**
@@ -126,18 +122,8 @@ export function getProperty<T>(
   return Object.prototype.hasOwnProperty.call(props, name) ? props[name] : undefined;
 }
 
-/** Type guard: is this node a link reference? */
-export function isRef(node: MOTLYNode | undefined): node is MOTLYRef {
-  return typeof node === "object" && node !== null && "linkTo" in node && "linkUps" in node && !Array.isArray(node) && !(node instanceof Date);
-}
-
-/** Type guard: is this node a data node (not a ref)? */
-export function isDataNode(node: MOTLYNode | undefined): node is MOTLYDataNode {
-  return typeof node === "object" && node !== null && !isRef(node);
-}
-
 /** Type guard: is this eq value an env reference? */
-export function isEnvRef(eq: MOTLYDataNode["eq"]): eq is MOTLYEnvRef {
+export function isEnvRef(eq: MOTLYNode["eq"]): eq is MOTLYEnvRef {
   return typeof eq === "object" && eq !== null && "env" in eq && !Array.isArray(eq) && !(eq instanceof Date);
 }
 
@@ -145,24 +131,27 @@ export function isEnvRef(eq: MOTLYDataNode["eq"]): eq is MOTLYEnvRef {
 export function isMotlyError(e: unknown): e is MOTLYError {
   return (
     typeof e === "object" && e !== null &&
-    "code" in e && "message" in e && "begin" in e && "end" in e
+    "code" in e && "message" in e && "parseId" in e && "begin" in e && "end" in e
   );
 }
 
 /** Options for creating a MOTLYSession. */
 export interface MOTLYSessionOptions {
-  /** When true, `$`-references produce errors. `:= $ref` (clone) is always allowed. */
+  /**
+   * When true, every use of a `$`-reference (`= $y`, `:= $y`, an include `$y`,
+   * and an array element `$y`) is the error `ref-not-allowed`, and the statement or
+   * array element that holds it is treated as if the reference did not resolve:
+   * nothing is copied. Default false.
+   */
   disableReferences?: boolean;
-}
-
-/** An error from reference validation. */
-export interface MOTLYValidationError {
-  /** Machine-readable error code (e.g. `"unresolved-reference"`). */
-  code: string;
-  /** Human-readable error message. */
-  message: string;
-  /** Path to the offending reference (e.g. `["spec", "ref"]`). */
-  path: string[];
-  /** Source location of the offending reference (if available). */
-  location?: MOTLYLocation;
+  /**
+   * How much the session's copies through references may read, across all of
+   * its `parse()` calls: 1 for each node copied and each deleted marker passed
+   * over, plus the UTF-8 bytes of every property name, string value and env
+   * name copied. A copy that would pass this total is the error
+   * `copy-limit-exceeded`, has no effect, and uses the rest up. A non-negative
+   * integer; anything else makes the `MOTLYSession` constructor throw a
+   * `RangeError`. Default 100000.
+   */
+  copyLimit?: number;
 }

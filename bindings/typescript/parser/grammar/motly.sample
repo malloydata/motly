@@ -1,7 +1,7 @@
 # A tour of MOTLY syntax, for eyeballing the grammar and for future tooling.
 
 # Bare and quoted property names, all the scalar value forms.
-name = my-service
+name = "my-service"
 `display name` = "My Service"
 port = 8080
 ratio = -1.5e-3
@@ -27,13 +27,13 @@ note = <<<
   backslashes \ stay literal
   >>>
 
-# Property blocks: replace (:), merge (bare), and clone (:=).
+# Property blocks: replace (:), merge (bare), and copy (:=).
 server: {
   host = localhost
   port = 80
 }
 server { tls = @true }       # merge into the block above
-mirror := server            # clone the whole subtree
+mirror := $server           # copy the whole node
 
 # Arrays: scalars, bare strings, nesting, and per-element properties.
 ports = [80, 443, 8080]
@@ -44,11 +44,17 @@ columns = [
   { name = label, width = 120 },
 ]
 
-# References: absolute, ancestor, relative, and indexed.
+# References: absolute, ancestor, relative, and indexed. Each names a node written above it.
 primary = $server.host
-parent = $^
-sibling = $^.port
+server.health {
+  snapshot := $^             # $^ is server, the parent of health
+  port = $^.port
+  service = $^^.name
+}
 first_tag = $tags[0]
+
+# Include: every property of the referenced node, merged into this block.
+backup { $server  port = 81 }
 
 # Definitions and deletions.
 debug

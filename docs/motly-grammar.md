@@ -1,141 +1,174 @@
 # MOTLY Grammar (EBNF)
 
-Changes from the previous grammar:
+This grammar, with the two rules under [Beyond the grammar](#beyond-the-grammar), says exactly which texts are MOTLY: a text is a MOTLY document when it fits the rule `document` from its first character to its last. What each statement does is described in the language reference, [language.md](language.md).
 
-- **Unified** `value` production to express that any value can have properties — there are no bare scalars in MOTLY.
-- **Renamed** `scalarValue` → `literal` (the atomic value types: string, number, boolean, date, none, envRef).
-- **Simplified** `arrayElement` to `value | properties` — each array element is a value.
-- **Added** `assignBoth` production for the `:=` operator.
-- **Added** `none` literal (`@none`) to the `literal` production.
-- **Added** `heredocString` (`<<<...>>>`) to the `string` production — a raw multi-line string with automatic dedentation based on the first non-empty line's indentation.
-- **Added** `envRef` production (`@env.NAME`) to the `literal` production — reads a value from the environment at resolution time.
-- **Removed** `propName "=" [ "..." ] properties` from `replaceProps` (was a synonym for `:`; confusing under new semantics where `=` only touches the value).
-- **Removed** `"{" "..." "}"` from `properties` (the `{ ... }` preserve-properties form is superseded by the orthogonality of `=` and `:`).
-- **Renamed** statement productions for clarity: `assignValue`, `assignBoth`, `replaceProps`, `mergeProps`.
-- **Changed** `reference` to split absolute vs. relative: `$path` (absolute, unchanged) vs. `$^[^]* [ "." refPath ]` (relative, dot-separated). `$^` alone is now a valid reference meaning "my parent". This makes `$^` a first-class linkable value.
+## Notation
+
+| Written | Means |
+|---|---|
+| `name ::= ...` | a rule |
+| `"text"` or `'text'` | exactly those characters |
+| `"a".."z"` | any one character from `a` to `z` |
+| `U+000A` | the character with that code point; `U+00C0..U+024F` is a range |
+| `ANY` | any one character |
+| `END` | the end of the text |
+| `A B` | `A`, then `B` |
+| `A \| B` | `A` or `B` |
+| `[ A ]` | `A`, or nothing |
+| `{ A }` | `A` any number of times, including none |
+| `( A )` | grouping |
+| `! A` | `A` does not come next. It looks ahead and takes no characters. |
+| `(* ... *)` | a comment |
+
+A sequence binds tighter than `|`: `A B | C D` is `A B` or `C D`. A `!` or a `..` applies to the one part next to it. Quoted text has no escapes, so `"\"` is one backslash.
+
+A rule whose name is in capitals is a token. Its parts are written with nothing between them, and each `{ A }` and `[ A ]` in it takes as many characters as it can. In every other rule, a `GAP` (whitespace and comments) may come between any two parts, and before and after the document.
+
+Where a value fits more than one alternative, the earliest is the one meant. `x = 10` is the number 10, because `NUMBER` comes before `string`. `x = 10px` is the string `10px`, because a `NUMBER` cannot run straight into a letter.
+
+## Grammar
 
 ```ebnf
-(* Entry point — commas are optional separators between statements *)
-document        ::= statementList
-statementList   ::= { "," } { statement { "," } }
+document      ::= statementList
 
-(* ================================================================
-   Statements
-   ================================================================
-   assignValue   — sets the value. Existing properties are preserved.
-                   If the value includes properties, they are merged.
-   assignBoth    — sets the value AND replaces all existing properties.
-                   With a reference, clones the referenced subtree.
-                   If the value includes properties, they are merged
-                   on top of the replaced (or cloned) properties.
-   replaceProps  — replaces properties only; the value is unchanged.
-   mergeProps    — merges into existing properties; the value is unchanged.
-   definition    — creates a flag (exists with no value or properties),
-                   or with "-" prefix, deletes a property.
-   clearAll      — removes all properties from current scope.
-   ================================================================ *)
-statement       ::= assignValue
-                  | assignBoth
-                  | replaceProps
-                  | mergeProps
-                  | clearAll
-                  | definition
+(* Commas between statements are optional and mean nothing. *)
+statementList ::= { "," } { statement { "," } }
 
-assignValue     ::= propName "=" value
-assignBoth      ::= propName ":=" value
-replaceProps    ::= propName ":" properties
-mergeProps      ::= propName properties
-definition      ::= [ "-" ] propName
-clearAll        ::= "-..."
+statement     ::= assignValue
+                | assignBoth
+                | replaceProps
+                | mergeProps
+                | include
+                | clearAll
+                | delete
+                | flag
 
-(* Property paths *)
-propName        ::= identifier { "." identifier }
+assignValue   ::= PATH "=" value        (* set the value; keep the properties *)
+assignBoth    ::= PATH ":=" value       (* set the value; replace the properties *)
+replaceProps  ::= PATH ":" properties   (* replace the properties; keep the value *)
+mergeProps    ::= PATH properties       (* merge into the properties; keep the value *)
+include       ::= REFERENCE             (* merge the referenced node's properties
+                                           into the block this is written in *)
+clearAll      ::= "-..."                (* remove every property of the block's node *)
+delete        ::= DELETE                (* the property is deleted *)
+flag          ::= PATH                  (* the property exists *)
 
-(* ================================================================
-   Values
-   ================================================================
-   Every value in MOTLY can have properties. A value combines a
-   literal, array, or reference with optional properties.
+properties    ::= "{" statementList "}"
 
-   In arrays, a property-only element (no literal, array, or
-   reference) is also valid — see arrayElement.
-   ================================================================ *)
-value           ::= literal [ properties ]
-                  | array [ properties ]
-                  | reference [ properties ]
+value         ::= ( literal | array | REFERENCE ) [ properties ]
 
-literal         ::= boolean | none | envRef | date | number | string
+array         ::= "[" [ arrayElement { "," arrayElement } [ "," ] ] "]"
+arrayElement  ::= value
+                | properties
 
-boolean         ::= "@true" | "@false"
-none            ::= "@none"
-envRef          ::= "@env." identifier
-date            ::= "@" isoDate
-number          ::= [ "-" ] digits [ "." digits ] [ exponent ]
-                  | [ "-" ] "." digits [ exponent ]
-string          ::= tripleString | tripleSingleString | heredocString | sqString | dqString | bareString
-reference       ::= "$" refPath
-                  | "$" "^" { "^" } [ "." refPath ]
-refPath         ::= refElement { "." refElement }
-refElement      ::= identifier [ "[" digits "]" ]
+literal       ::= BOOLEAN | NONE | ENV | DATE | NUMBER | string
+string        ::= HEREDOC | TRIPLE_DOUBLE | TRIPLE_SINGLE | DOUBLE | SINGLE | BARE
 
-exponent        ::= ( "e" | "E" ) [ "+" | "-" ] digits
-digits          ::= digit { digit }
-digit           ::= "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+(* ---- Names, paths and references -------------------------------- *)
 
-(* ISO 8601 date/datetime *)
-isoDate         ::= year "-" month "-" day [ "T" time [ timezone ] ]
-time            ::= hour ":" minute [ ":" second [ "." fraction ] ]
-timezone        ::= "Z" | ( "+" | "-" ) hour [ ":" ] minute
-year            ::= digit digit digit digit
-month           ::= digit digit
-day             ::= digit digit
-hour            ::= digit digit
-minute          ::= digit digit
-second          ::= digit digit
-fraction        ::= digits
+PATH          ::= NAME { "." NAME }
+DELETE        ::= "-" PATH
+NAME          ::= BARE | BACKTICK
 
-(* Arrays — each element is a value, or properties alone *)
-array           ::= "[" [ arrayElements ] "]"
-arrayElements   ::= arrayElement { "," arrayElement } [ "," ]
-arrayElement    ::= value
-                  | properties
+REFERENCE     ::= "$" REF_PATH
+                | "$" "^" { "^" } [ "." REF_PATH ]
+REF_PATH      ::= REF_STEP { "." REF_STEP }
+REF_STEP      ::= NAME [ "[" DIGITS "]" ]
 
-(* Properties block *)
-properties      ::= "{" statementList "}"
+(* A bare character is a letter, a digit or an underscore. The letters
+   are the Latin ones, plain and accented; U+00D7 and U+00F7, the
+   multiplication and division signs, are left out.
 
-(* Identifiers — for property names *)
-identifier      ::= bqString | bareString
+   A "$" starts a word, so it may not come straight after a bare
+   character: abc$def is not MOTLY, and "abc$def" is a string. *)
+BARE          ::= BARE_CHAR { BARE_CHAR } ! "$"
+BARE_CHAR     ::= "A".."Z" | "a".."z" | "0".."9" | "_"
+                | U+00C0..U+00D6 | U+00D8..U+00F6 | U+00F8..U+024F
+                | U+1E00..U+1EFF
 
-(* String literals *)
-bareString      ::= bareChar { bareChar }
-bareChar        ::= letter | digit | "_"
-letter          ::= "A"-"Z" | "a"-"z" | extendedLatin
-extendedLatin   ::= (* Unicode: U+00C0–U+024F, U+1E00–U+1EFF *)
+(* What may follow a number, a constant or a date: no letter, digit or
+   underscore, so 10px is one bare string and @truex is not MOTLY;
+   and no "$". *)
+WORD_END      ::= ! ( BARE_CHAR | "$" )
 
-tripleString    ::= '"""' { tripleChar } '"""'
-tripleChar      ::= (* any character except unescaped """, or escape sequence *)
+(* ---- Constants, dates and numbers ------------------------------- *)
 
-tripleSingleString ::= "'''" { tripleSingleChar } "'''"
-tripleSingleChar   ::= (* any character; backslash pairs with next char; only ''' closes *)
+BOOLEAN       ::= ( "@true" | "@false" ) WORD_END
+NONE          ::= "@none" WORD_END
+ENV           ::= "@env." NAME
 
-heredocString      ::= "<<<" { heredocChar } ">>>"
-heredocChar        ::= (* any character; raw semantics; only >>> closes *)
-                       (* The indentation of the first non-empty line sets the baseline.
-                          That amount of leading whitespace is stripped from all lines. *)
+(* DAY allows 31 in every month. Which days exist is stated under
+   Beyond the grammar. *)
+DATE          ::= "@" YEAR "-" MONTH "-" DAY [ "T" TIME ] WORD_END
+TIME          ::= HOUR ":" MINUTE [ ":" SECOND [ "." DIGITS ] ]
+                  ( ZONE | ! ( "+" | "-" ) )
+ZONE          ::= "Z" | ( "+" | "-" ) HOUR [ ":" ] MINUTE
+YEAR          ::= DIGIT DIGIT DIGIT DIGIT
+MONTH         ::= "0" "1".."9" | "1" "0".."2"
+DAY           ::= "0" "1".."9" | ( "1" | "2" ) DIGIT | "3" ( "0" | "1" )
+HOUR          ::= ( "0" | "1" ) DIGIT | "2" "0".."3"
+MINUTE        ::= "0".."5" DIGIT
+SECOND        ::= "0".."5" DIGIT
 
-dqString        ::= '"' { dqChar } '"'
-dqChar          ::= (* any character except ", \, newline, or escape sequence *)
+NUMBER        ::= [ "-" ] ( DIGITS [ "." DIGITS ] | "." DIGITS ) [ EXPONENT ]
+                  WORD_END
+EXPONENT      ::= ( "e" | "E" ) [ "+" | "-" ] DIGITS
+DIGITS        ::= DIGIT { DIGIT }
+DIGIT         ::= "0".."9"
 
-sqString        ::= "'" { sqChar } "'"
-sqChar          ::= (* any character except ', newline; backslash pairs with next char literally *)
+(* ---- Quoted strings ---------------------------------------------- *)
 
-bqString        ::= "`" { bqChar } "`"
-bqChar          ::= (* any character except `, \, newline, or escape sequence *)
+(* In DOUBLE, TRIPLE_DOUBLE and BACKTICK a backslash starts an escape.
+   In SINGLE and TRIPLE_SINGLE a backslash and the character after it
+   are both kept as written. DOUBLE, BACKTICK and SINGLE are written on
+   one line: none holds a line end, even after a backslash. *)
+DOUBLE        ::= '"' { ! ( '"' | EOL_CHAR ) ( LINE_ESCAPE | ! "\" ANY ) } '"'
+TRIPLE_DOUBLE ::= '"""' { ! '"""' ( ESCAPE | ! "\" ANY ) } '"""'
+BACKTICK      ::= "`" { ! ( "`" | EOL_CHAR ) ( LINE_ESCAPE | ! "\" ANY ) } "`"
+SINGLE        ::= "'" { ! ( "'" | EOL_CHAR ) ( "\" ! EOL_CHAR ANY | ! "\" ANY ) } "'"
+TRIPLE_SINGLE ::= "'''" { ! "'''" ( "\" ANY | ! "\" ANY ) } "'''"
 
-(* Escape sequences (dqString, tripleString, bqString): \b \f \n \r \t \uXXXX \char *)
-(* Raw strings (sqString, tripleSingleString, heredocString): backslash is literal *)
+(* \b \f \n \r \t are the usual control characters. \uXXXX is one UTF-16
+   code unit. \uD800 to \uDFFF may appear only as a high surrogate escape
+   followed at once by a low one; together they are one character.
+   A backslash before any other character gives that character. *)
+ESCAPE        ::= "\" ( "u" UNICODE | ! "u" ANY )
+LINE_ESCAPE   ::= ! ( "\" EOL_CHAR ) ESCAPE
+UNICODE       ::= PLAIN_UNIT | HIGH_UNIT "\" "u" LOW_UNIT
+PLAIN_UNIT    ::= ! ( "d" | "D" ) HEX HEX HEX HEX
+                | ( "d" | "D" ) "0".."7" HEX HEX
+HIGH_UNIT     ::= ( "d" | "D" ) ( "8" | "9" | "a" | "b" | "A" | "B" ) HEX HEX
+LOW_UNIT      ::= ( "d" | "D" ) ( "c".."f" | "C".."F" ) HEX HEX
+HEX           ::= DIGIT | "a".."f" | "A".."F"
 
-(* Whitespace and comments — allowed between tokens *)
-whitespace      ::= " " | "\t" | "\r" | "\n"
-comment         ::= "#" { (* any char except newline *) } newline
+(* ---- Heredoc ------------------------------------------------------- *)
+
+(* Nothing but spaces and tabs may follow <<< on its line. The text is
+   the lines between that line and the closing line, which holds >>> and
+   nothing else but spaces and tabs. Nothing in it is an escape. Every
+   line loses the indentation of the least-indented line that is not
+   blank, and keeps its line end. *)
+HEREDOC       ::= "<<<" { BLANK } EOL
+                  { ! HEREDOC_CLOSE { ! NEWLINE ANY } NEWLINE }
+                  HEREDOC_CLOSE
+HEREDOC_CLOSE ::= { BLANK } ">>>" { BLANK } ( EOL | [ CR ] END )
+
+(* ---- Whitespace and comments ------------------------------------ *)
+
+GAP           ::= { WHITESPACE | COMMENT }
+WHITESPACE    ::= BLANK | CR | NEWLINE
+COMMENT       ::= "#" { ! EOL_CHAR ANY }
+BLANK         ::= " " | TAB
+EOL           ::= [ CR ] NEWLINE
+EOL_CHAR      ::= CR | NEWLINE
+TAB           ::= U+0009
+NEWLINE       ::= U+000A
+CR            ::= U+000D
 ```
+
+## Beyond the grammar
+
+Two rules are not in the grammar above:
+
+- **Nesting.** `{ }` blocks and `[ ]` arrays, counted together, nest at most 100 deep. Deeper nesting is the parse error `nesting-too-deep`.
+- **Days of the month.** The day of a `DATE` must exist in its month and year.

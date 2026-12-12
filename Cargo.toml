@@ -2,6 +2,7 @@
 name = "motly-rust"
 version = "0.9.1"
 edition = "2021"
+rust-version = "1.87"
 license = "MIT"
 
 [lib]
@@ -11,10 +12,14 @@ crate-type = ["lib"]
 name = "motly"
 path = "src/main.rs"
 
+[[example]]
+name = "fuzz-harness"
+path = "fuzz/rust-harness.rs"
+
 [dependencies]
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = { version = "1", features = ["unbounded_depth"] }
 
 [profile.release]
 lto = true
