@@ -1,15 +1,9 @@
 import {
   MOTLYNode,
-  MOTLYDataNode,
-  MOTLYRef,
-  MOTLYRefSegment,
-  MOTLYLocation,
   MOTLYSchemaError,
-  MOTLYValidationError,
-  isRef,
-  formatRef,
   getProperty,
 } from "../../interface/src/types";
+import { MAX_DEPTH } from "./ast";
 
 /** Push a schema error, attaching node location if available. */
 function pushSchemaError(
@@ -17,156 +11,11 @@ function pushSchemaError(
   code: string,
   message: string,
   path: string[],
-  node?: MOTLYDataNode
+  node?: MOTLYNode
 ): void {
   const err: MOTLYSchemaError = { code, message, path };
   if (node?.location) err.location = node.location;
   errors.push(err);
-}
-
-// ── Reference Validation ────────────────────────────────────────
-
-export function validateReferences(root: MOTLYDataNode): MOTLYValidationError[] {
-  const errors: MOTLYValidationError[] = [];
-  const path: string[] = [];
-  const ancestors: MOTLYDataNode[] = [root];
-  walkRefs(root, path, ancestors, root, errors);
-  return errors;
-}
-
-function walkRefs(
-  node: MOTLYDataNode,
-  path: string[],
-  ancestors: MOTLYDataNode[],
-  root: MOTLYDataNode,
-  errors: MOTLYValidationError[]
-): void {
-  if (node.eq !== undefined && Array.isArray(node.eq)) {
-    walkArrayRefs(node.eq, path, ancestors, node, root, errors);
-  }
-
-  if (node.properties) {
-    for (const key of Object.keys(node.properties)) {
-      const childPv = node.properties[key];
-      path.push(key);
-
-      if (isRef(childPv)) {
-        const errMsg = checkLink(childPv, ancestors, root);
-        if (errMsg !== null) {
-          const err: MOTLYValidationError = {
-            message: errMsg,
-            path: [...path],
-            code: "unresolved-reference",
-          };
-          if (node.location) err.location = node.location;
-          errors.push(err);
-        }
-      } else {
-        ancestors.push(node);
-        walkRefs(childPv, path, ancestors, root, errors);
-        ancestors.pop();
-      }
-
-      path.pop();
-    }
-  }
-}
-
-function walkArrayRefs(
-  arr: MOTLYNode[],
-  path: string[],
-  ancestors: MOTLYDataNode[],
-  parentNode: MOTLYDataNode,
-  root: MOTLYDataNode,
-  errors: MOTLYValidationError[]
-): void {
-  for (let i = 0; i < arr.length; i++) {
-    const elemPv = arr[i];
-    const idxKey = `[${i}]`;
-    path.push(idxKey);
-
-    if (isRef(elemPv)) {
-      const errMsg = checkLink(elemPv, ancestors, root);
-      if (errMsg !== null) {
-        errors.push({
-          message: errMsg,
-          path: [...path],
-          code: "unresolved-reference",
-        });
-      }
-    } else {
-      ancestors.push(parentNode);
-      walkRefs(elemPv, path, ancestors, root, errors);
-      ancestors.pop();
-    }
-
-    path.pop();
-  }
-}
-
-function checkLink(
-  link: MOTLYRef,
-  ancestors: MOTLYDataNode[],
-  root: MOTLYDataNode
-): string | null {
-  const linkStr = formatRef(link);
-
-  let start: MOTLYDataNode;
-  if (link.linkUps === 0) {
-    start = root;
-  } else {
-    const idx = ancestors.length - link.linkUps;
-    if (idx < 0 || idx >= ancestors.length) {
-      return `Reference "${linkStr}" goes ${link.linkUps} level(s) up but only ${ancestors.length} ancestor(s) available`;
-    }
-    start = ancestors[idx];
-  }
-
-  return resolvePath(start, link.linkTo, linkStr);
-}
-
-function resolvePath(
-  start: MOTLYDataNode,
-  segments: MOTLYRefSegment[],
-  linkStr: string
-): string | null {
-  let current: MOTLYDataNode | "terminal" = start;
-
-  for (const seg of segments) {
-    if (current === "terminal") {
-      return `Reference "${linkStr}" could not be resolved: cannot follow path through a link`;
-    }
-
-    if (typeof seg === "string") {
-      if (!current.properties) {
-        return `Reference "${linkStr}" could not be resolved: property "${seg}" not found (node has no properties)`;
-      }
-      const childPv: MOTLYNode | undefined = getProperty(current.properties, seg);
-      if (childPv === undefined) {
-        return `Reference "${linkStr}" could not be resolved: property "${seg}" not found`;
-      }
-      if (isRef(childPv)) {
-        current = "terminal";
-      } else {
-        current = childPv;
-      }
-    } else {
-      if (current.eq === undefined || !Array.isArray(current.eq)) {
-        return `Reference "${linkStr}" could not be resolved: index [${seg}] used on non-array`;
-      }
-      if (seg >= current.eq.length) {
-        return `Reference "${linkStr}" could not be resolved: index [${seg}] out of bounds (array length ${current.eq.length})`;
-      }
-      const elemPv: MOTLYNode = current.eq[seg];
-      if (isRef(elemPv)) {
-        current = "terminal";
-      } else {
-        current = elemPv;
-      }
-    }
-  }
-
-  return null;
 }
 
 // ── Schema Validation ───────────────────────────────────────────
@@ -176,11 +25,71 @@ function resolvePath(
 // OPTIONAL, ADDITIONAL, VALUE, ONEOF, ENUM, MATCHES, MIN, MAX,
 // MIN_LENGTH, MAX_LENGTH, EXCLUSIVE, REQUIRES.
 
-const MAX_VALIDATION_DEPTH = 64;
+/**
+ * How many constraints validation may be inside at once. One level of a
+ * document can pass through two (an inline constraint and the union member it
+ * names), so twice the deepest tree a session can build always fits.
+ */
+const MAX_VALIDATION_DEPTH = 2 * MAX_DEPTH;
+
+/**
+ * How many type names validation may be resolving at once. Every recursion in
+ * the validator passes through a type name or through a constraint counted by
+ * MAX_VALIDATION_DEPTH, so the two limits together keep it inside the stack
+ * whatever the schema and the tree.
+ */
+const MAX_TYPE_NESTING = 500;
+
+/**
+ * What `pattern` uses that a MATCHES pattern may not: a back-reference or a
+ * look-around. The schema language leaves them out so that a pattern can be
+ * matched in time proportional to the string. This validator still runs the
+ * pattern with `RegExp`, which backtracks, so a pattern such as `(x+x+)+y`
+ * can take time exponential in the length of the string.
+ */
+function disallowedInPattern(pattern: string): "back-reference" | "look-around" | undefined {
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (!inClass && next !== undefined && next >= "1" && next <= "9") return "back-reference";
+      if (!inClass && next === "k" && pattern[i + 2] === "<") return "back-reference";
+      i++;
+    } else if (inClass) {
+      if (ch === "]") inClass = false;
+    } else if (ch === "[") {
+      inClass = true;
+    } else if (ch === "(" && pattern[i + 1] === "?") {
+      const kind = pattern.slice(i + 2, i + 4);
+      if (kind[0] === "=" || kind[0] === "!" || kind === "<=" || kind === "<!") return "look-around";
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Report that validation stops at `path` because it has gone as deep as it
+ * may. A path longer than any document can nest is the tree's doing;
+ * otherwise the schema's types nest that deep on their own.
+ */
+function pushTooDeep(errors: MOTLYSchemaError[], path: string[], target: MOTLYNode): void {
+  if (path.length > MAX_DEPTH) {
+    pushSchemaError(
+      errors,
+      "tree-too-deep",
+      `Nested ${path.length} levels deep, deeper than validation follows; a MOTLY document nests at most ${MAX_DEPTH}`,
+      [...path],
+      target
+    );
+  } else {
+    pushSchemaError(errors, "invalid-schema", "The schema's types nest too deep to follow here", [...path], target);
+  }
+}
 
 // Pre-loaded types: the validator seeds the namespace with these
 // before reading user-defined types from the schema's TYPES block.
-const PRELOADED_TYPES: ReadonlyMap<string, MOTLYDataNode> = new Map<string, MOTLYDataNode>([
+const PRELOADED_TYPES: ReadonlyMap<string, MOTLYNode> = new Map<string, MOTLYNode>([
   ["string",  { properties: { VALUE: { eq: "string" } } }],
   ["number",  { properties: { VALUE: { eq: "number" } } }],
   ["integer", { properties: { VALUE: { eq: "integer" } } }],
@@ -191,146 +100,201 @@ const PRELOADED_TYPES: ReadonlyMap<string, MOTLYDataNode> = new Map<string, MOTL
   ["any",     { properties: { ADDITIONAL: { eq: "accept" } } }],
 ]);
 
+/** What one validateSchema() call keeps while it runs. */
+interface Validation {
+  types: ReadonlyMap<string, MOTLYNode>;
+  /** For each type name asked about so far, whether it refers to itself. */
+  selfReferential: Map<string, boolean>;
+  /**
+   * The errors from trying a node against a union member, by node and then by
+   * `${depth} ${typeName}`. Every union tried on a parent tries its children
+   * again, so without these a failing recursive union takes time exponential
+   * in the depth of the tree. The depth is part of the key because where a
+   * trial starts decides where it meets MAX_VALIDATION_DEPTH. Only the count
+   * and the messages of a trial's errors are read, never their paths, so a
+   * node reached by two paths can share them.
+   */
+  unionTrials: Map<MOTLYNode, Map<string, MOTLYSchemaError[]>>;
+  /** How many type names are being resolved, each inside the one before. */
+  typeNesting: number;
+}
+
 export function validateSchema(
-  tag: MOTLYDataNode,
-  schema: MOTLYDataNode
+  tag: MOTLYNode,
+  schema: MOTLYNode
 ): MOTLYSchemaError[] {
   const errors: MOTLYSchemaError[] = [];
-  const types = buildTypesMap(schema, errors);
-  validateConstraint(tag, schema, types, [], errors, 0);
+  const v: Validation = {
+    types: buildTypesMap(schema, errors),
+    selfReferential: new Map(),
+    unionTrials: new Map(),
+    typeNesting: 0,
+  };
+  validateConstraint(isPresent(tag) ? tag : {}, schema, v, [], errors, 0);
   return errors;
 }
 
 function buildTypesMap(
-  schema: MOTLYDataNode,
+  schema: MOTLYNode,
   errors: MOTLYSchemaError[]
-): Map<string, MOTLYDataNode> {
+): Map<string, MOTLYNode> {
   const types = new Map(PRELOADED_TYPES);
-  const typesNode = getDirective(schema, "TYPES");
-  if (typesNode?.properties) {
-    for (const [name, pv] of Object.entries(typesNode.properties)) {
-      if (isRef(pv)) continue;
-      if (PRELOADED_TYPES.has(name)) {
-        errors.push({
-          message: `Type "${name}" cannot shadow pre-loaded type`,
-          path: ["TYPES", name],
-          code: "invalid-schema",
-        });
-        continue;
-      }
-      types.set(name, pv);
+  for (const [name, pv] of presentProperties(getDirective(schema, "TYPES"))) {
+    if (PRELOADED_TYPES.has(name)) {
+      errors.push({
+        message: `Type "${name}" cannot shadow pre-loaded type`,
+        path: ["TYPES", name],
+        code: "invalid-schema",
+      });
+      continue;
     }
+    types.set(name, pv);
   }
   return types;
 }
 
+// ── Reading the tree ────────────────────────────────────────────
+//
+// A deleted node does not exist for any reader of the tree: a deleted
+// property is a missing property. The tree may come from a caller rather
+// than a session, so anything where a node should be that is not an object
+// is treated the same way.
+
+function isPresent(node: unknown): node is MOTLYNode {
+  return typeof node === "object" && node !== null && !(node as MOTLYNode).deleted;
+}
+
+function presentProperty(node: MOTLYNode, name: string): MOTLYNode | undefined {
+  const props = node.properties;
+  if (typeof props !== "object" || props === null) return undefined;
+  const child = getProperty(props, name);
+  return isPresent(child) ? child : undefined;
+}
+
+/** The node's present properties, in the order of its property bag. */
+function presentProperties(node: MOTLYNode | undefined): [string, MOTLYNode][] {
+  const props = node?.properties;
+  if (typeof props !== "object" || props === null) return [];
+  const present: [string, MOTLYNode][] = [];
+  for (const key of Object.keys(props)) {
+    const child = props[key];
+    if (isPresent(child)) present.push([key, child]);
+  }
+  return present;
+}
+
 /** Read a directive property from a constraint node. */
-function getDirective(node: MOTLYDataNode, name: string): MOTLYDataNode | undefined {
-  const pv = getProperty(node.properties, name);
-  if (pv === undefined || isRef(pv)) return undefined;
-  return pv;
+function getDirective(node: MOTLYNode, name: string): MOTLYNode | undefined {
+  return presentProperty(node, name);
 }
 
 // ── Core constraint validation ──────────────────────────────────
 
 function validateConstraint(
-  target: MOTLYDataNode,
-  constraint: MOTLYDataNode,
-  types: ReadonlyMap<string, MOTLYDataNode>,
+  target: MOTLYNode,
+  constraint: MOTLYNode,
+  v: Validation,
   path: string[],
   errors: MOTLYSchemaError[],
   depth: number
 ): void {
   if (depth > MAX_VALIDATION_DEPTH) {
-    pushSchemaError(errors, "invalid-schema", "Maximum validation depth exceeded (possible recursive type cycle)", [...path], target);
+    pushTooDeep(errors, path, target);
     return;
   }
 
   // ONEOF — union dispatch
   const oneOfNode = getDirective(constraint, "ONEOF");
   if (oneOfNode && Array.isArray(oneOfNode.eq)) {
-    validateOneOfArray(target, oneOfNode.eq, types, path, errors, depth);
+    validateOneOfArray(target, oneOfNode.eq, v, path, errors, depth);
     return;
   }
 
   // VALUE — value slot constraint
   const valueNode = getDirective(constraint, "VALUE");
   if (valueNode) {
-    validateValue(target, valueNode, types, path, errors, depth);
+    validateValue(target, valueNode, v.types, path, errors);
   }
 
   // Property structure (REQUIRED, OPTIONAL, ADDITIONAL, EXCLUSIVE, REQUIRES)
-  validateProperties(target, constraint, types, path, errors, depth);
+  validateProperties(target, constraint, v, path, errors, depth);
 }
 
 // ── Value slot validation ───────────────────────────────────────
 
 function validateValue(
-  target: MOTLYDataNode,
-  valueNode: MOTLYDataNode,
-  types: ReadonlyMap<string, MOTLYDataNode>,
+  target: MOTLYNode,
+  valueNode: MOTLYNode,
+  types: ReadonlyMap<string, MOTLYNode>,
   path: string[],
-  errors: MOTLYSchemaError[],
-  depth: number
+  errors: MOTLYSchemaError[]
 ): void {
-  const valueType = typeof valueNode.eq === "string" ? valueNode.eq : undefined;
-  if (!valueType) return;
-
   const eq = target.eq;
-  switch (valueType) {
-    case "string":
-      if (typeof eq !== "string") {
-        pushSchemaError(errors, "wrong-type", `Expected string, got ${describeValue(eq)}`, [...path], target);
-        return;
-      }
-      validateStringRefinements(eq, valueNode, path, errors, target);
-      break;
+  const followed = new Set<string>();
+  for (;;) {
+    const valueType = typeof valueNode.eq === "string" ? valueNode.eq : undefined;
+    if (!valueType) return;
 
-    case "number":
-      if (typeof eq !== "number") {
-        pushSchemaError(errors, "wrong-type", `Expected number, got ${describeValue(eq)}`, [...path], target);
+    switch (valueType) {
+      case "string":
+        if (typeof eq !== "string") {
+          pushSchemaError(errors, "wrong-type", `Expected string, got ${describeValue(eq)}`, [...path], target);
+          return;
+        }
+        validateStringRefinements(eq, valueNode, path, errors, target);
         return;
-      }
-      validateNumberRefinements(eq, valueNode, path, errors, target);
-      break;
 
-    case "integer":
-      if (typeof eq !== "number" || !Number.isInteger(eq)) {
-        pushSchemaError(errors, "wrong-type", `Expected integer, got ${describeValue(eq)}`, [...path], target);
+      case "number":
+        if (typeof eq !== "number") {
+          pushSchemaError(errors, "wrong-type", `Expected number, got ${describeValue(eq)}`, [...path], target);
+          return;
+        }
+        validateNumberRefinements(eq, valueNode, path, errors, target);
         return;
-      }
-      validateNumberRefinements(eq, valueNode, path, errors, target);
-      break;
 
-    case "boolean":
-      if (typeof eq !== "boolean") {
-        pushSchemaError(errors, "wrong-type", `Expected boolean, got ${describeValue(eq)}`, [...path], target);
+      case "integer":
+        if (typeof eq !== "number" || !Number.isInteger(eq)) {
+          pushSchemaError(errors, "wrong-type", `Expected integer, got ${describeValue(eq)}`, [...path], target);
+          return;
+        }
+        validateNumberRefinements(eq, valueNode, path, errors, target);
         return;
-      }
-      validateEnumRefinement(eq, valueNode, path, errors, target);
-      break;
 
-    case "date":
-      if (!(eq instanceof Date)) {
-        pushSchemaError(errors, "wrong-type", `Expected date, got ${describeValue(eq)}`, [...path], target);
+      case "boolean":
+        if (typeof eq !== "boolean") {
+          pushSchemaError(errors, "wrong-type", `Expected boolean, got ${describeValue(eq)}`, [...path], target);
+          return;
+        }
+        validateEnumRefinement(eq, valueNode, path, errors, target);
         return;
-      }
-      validateEnumRefinement(eq, valueNode, path, errors, target);
-      break;
 
-    default: {
-      // User-defined value type — resolve its VALUE constraint
-      const typeDef = types.get(valueType);
-      if (!typeDef) {
-        pushSchemaError(errors, "invalid-schema", `Unknown VALUE type "${valueType}"`, [...path], target);
+      case "date":
+        if (!(eq instanceof Date)) {
+          pushSchemaError(errors, "wrong-type", `Expected date, got ${describeValue(eq)}`, [...path], target);
+          return;
+        }
+        validateEnumRefinement(eq, valueNode, path, errors, target);
         return;
+
+      default: {
+        // User-defined value type — resolve its VALUE constraint
+        if (followed.has(valueType)) {
+          pushSchemaError(errors, "invalid-schema", selfReference(valueType), [...path], target);
+          return;
+        }
+        followed.add(valueType);
+        const typeDef = types.get(valueType);
+        if (!typeDef) {
+          pushSchemaError(errors, "invalid-schema", `Unknown VALUE type "${valueType}"`, [...path], target);
+          return;
+        }
+        const innerValue = getDirective(typeDef, "VALUE");
+        if (!innerValue) {
+          pushSchemaError(errors, "invalid-schema", `Type "${valueType}" cannot be used as a VALUE type (no VALUE constraint)`, [...path], target);
+          return;
+        }
+        valueNode = innerValue;
       }
-      const innerValue = getDirective(typeDef, "VALUE");
-      if (!innerValue) {
-        pushSchemaError(errors, "invalid-schema", `Type "${valueType}" cannot be used as a VALUE type (no VALUE constraint)`, [...path], target);
-        return;
-      }
-      validateValue(target, innerValue, types, path, errors, depth + 1);
     }
   }
 }
@@ -338,33 +302,42 @@ function validateValue(
 /** Describe a value for error messages. */
 function describeValue(eq: unknown): string {
   if (eq === undefined) return "no value";
-  if (eq instanceof Date) return `date ${eq.toISOString()}`;
+  if (eq instanceof Date) return Number.isNaN(eq.getTime()) ? "invalid date" : `date ${eq.toISOString()}`;
   if (Array.isArray(eq)) return "array";
   if (typeof eq === "string") return `string ${JSON.stringify(eq)}`;
   if (typeof eq === "number" || typeof eq === "boolean") return `${typeof eq} ${eq}`;
   return typeof eq;
 }
 
+function selfReference(typeName: string): string {
+  return `Type "${typeName}" refers to itself without descending into the document`;
+}
+
 // ── Refinements ─────────────────────────────────────────────────
 
 function validateStringRefinements(
   value: string,
-  valueNode: MOTLYDataNode,
+  valueNode: MOTLYNode,
   path: string[],
   errors: MOTLYSchemaError[],
-  target: MOTLYDataNode
+  target: MOTLYNode
 ): void {
   validateEnumRefinement(value, valueNode, path, errors, target);
 
   const matchesNode = getDirective(valueNode, "MATCHES");
   if (matchesNode && typeof matchesNode.eq === "string") {
-    try {
-      const re = new RegExp(matchesNode.eq);
-      if (!re.test(value)) {
-        pushSchemaError(errors, "pattern-mismatch", `Value "${value}" does not match pattern "${matchesNode.eq}"`, [...path], target);
+    const disallowed = disallowedInPattern(matchesNode.eq);
+    if (disallowed !== undefined) {
+      pushSchemaError(errors, "invalid-schema", `MATCHES pattern "${matchesNode.eq}" uses a ${disallowed}, which MATCHES does not allow`, [...path], target);
+    } else {
+      try {
+        const re = new RegExp(matchesNode.eq);
+        if (!re.test(value)) {
+          pushSchemaError(errors, "pattern-mismatch", `Value "${value}" does not match pattern "${matchesNode.eq}"`, [...path], target);
+        }
+      } catch (e) {
+        pushSchemaError(errors, "invalid-schema", `Invalid regex pattern "${matchesNode.eq}": ${e}`, [...path], target);
       }
-    } catch (e) {
-      pushSchemaError(errors, "invalid-schema", `Invalid regex pattern "${matchesNode.eq}": ${e}`, [...path], target);
     }
   }
 
@@ -381,10 +354,10 @@ function validateStringRefinements(
 
 function validateNumberRefinements(
   value: number,
-  valueNode: MOTLYDataNode,
+  valueNode: MOTLYNode,
   path: string[],
   errors: MOTLYSchemaError[],
-  target: MOTLYDataNode
+  target: MOTLYNode
 ): void {
   validateEnumRefinement(value, valueNode, path, errors, target);
 
@@ -401,16 +374,15 @@ function validateNumberRefinements(
 
 function validateEnumRefinement(
   value: string | number | boolean | Date,
-  valueNode: MOTLYDataNode,
+  valueNode: MOTLYNode,
   path: string[],
   errors: MOTLYSchemaError[],
-  target: MOTLYDataNode
+  target: MOTLYNode
 ): void {
   const enumNode = getDirective(valueNode, "ENUM");
   if (!enumNode || !Array.isArray(enumNode.eq)) return;
 
   const matches = enumNode.eq.some((a) => {
-    if (isRef(a)) return false;
     const aeq = a.eq;
     if (aeq instanceof Date && value instanceof Date) {
       return aeq.getTime() === value.getTime();
@@ -419,9 +391,7 @@ function validateEnumRefinement(
   });
 
   if (!matches) {
-    const allowed = enumNode.eq
-      .filter((a): a is MOTLYDataNode => !isRef(a))
-      .map((a) => String(a.eq));
+    const allowed = enumNode.eq.map((a) => String(a.eq));
     pushSchemaError(errors, "invalid-enum-value", `${describeValue(value)} is not one of: [${allowed.join(", ")}]`, [...path], target);
   }
 }
@@ -432,12 +402,13 @@ type AdditionalPolicy =
   | { kind: "reject" }
   | { kind: "accept" }
   | { kind: "type"; typeName: string }
-  | { kind: "inline"; constraint: MOTLYDataNode };
+  | { kind: "inline"; constraint: MOTLYNode };
 
-function getAdditionalPolicy(constraint: MOTLYDataNode): AdditionalPolicy {
-  const pv = getProperty(constraint.properties, "ADDITIONAL");
+const STRUCTURAL_DIRECTIVES = ["VALUE", "REQUIRED", "OPTIONAL", "ADDITIONAL", "ONEOF"];
+
+function getAdditionalPolicy(constraint: MOTLYNode): AdditionalPolicy {
+  const pv = getDirective(constraint, "ADDITIONAL");
   if (pv === undefined) return { kind: "reject" };
-  if (isRef(pv)) return { kind: "reject" };
 
   if (typeof pv.eq === "string") {
     if (pv.eq === "reject") return { kind: "reject" };
@@ -446,99 +417,72 @@ function getAdditionalPolicy(constraint: MOTLYDataNode): AdditionalPolicy {
   }
 
   // Inline constraint (has structural directives) or bare flag (accept)
-  if (pv.properties) {
-    const keys = Object.keys(pv.properties);
-    if (keys.some((k) => k === "VALUE" || k === "REQUIRED" || k === "OPTIONAL" || k === "ADDITIONAL" || k === "ONEOF")) {
-      return { kind: "inline", constraint: pv };
-    }
+  if (STRUCTURAL_DIRECTIVES.some((d) => getDirective(pv, d) !== undefined)) {
+    return { kind: "inline", constraint: pv };
   }
 
   return { kind: "accept" }; // bare ADDITIONAL = accept
 }
 
 function validateProperties(
-  target: MOTLYDataNode,
-  constraint: MOTLYDataNode,
-  types: ReadonlyMap<string, MOTLYDataNode>,
+  target: MOTLYNode,
+  constraint: MOTLYNode,
+  v: Validation,
   path: string[],
   errors: MOTLYSchemaError[],
   depth: number
 ): void {
-  const required = getDirective(constraint, "REQUIRED")?.properties;
-  const optional = getDirective(constraint, "OPTIONAL")?.properties;
+  const required = presentProperties(getDirective(constraint, "REQUIRED"));
+  const optional = presentProperties(getDirective(constraint, "OPTIONAL"));
   const additional = getAdditionalPolicy(constraint);
-  const targetProps = target.properties;
 
   // Check required properties
-  if (required) {
-    for (const [key, propDefPv] of Object.entries(required)) {
-      if (isRef(propDefPv)) continue;
-      const propPath = [...path, key];
-      const targetValue = getProperty(targetProps, key);
-      if (targetValue === undefined) {
-        pushSchemaError(errors, "missing-required", `Missing required property "${key}"`, propPath, target);
-      } else {
-        validatePropertyValue(targetValue, propDefPv, types, propPath, errors, depth);
-      }
+  for (const [key, propDef] of required) {
+    const propPath = [...path, key];
+    const child = presentProperty(target, key);
+    if (child === undefined) {
+      pushSchemaError(errors, "missing-required", `Missing required property "${key}"`, propPath, target);
+    } else {
+      validatePropertyValue(child, propDef, v, propPath, errors, depth);
     }
   }
 
   // Check optional properties that exist
-  if (optional && targetProps) {
-    for (const [key, propDefPv] of Object.entries(optional)) {
-      if (isRef(propDefPv)) continue;
-      const targetValue = getProperty(targetProps, key);
-      if (targetValue !== undefined) {
-        validatePropertyValue(targetValue, propDefPv, types, [...path, key], errors, depth);
-      }
+  for (const [key, propDef] of optional) {
+    const child = presentProperty(target, key);
+    if (child !== undefined) {
+      validatePropertyValue(child, propDef, v, [...path, key], errors, depth);
     }
   }
 
   // Check unknown properties
-  if (targetProps) {
-    const knownKeys = new Set<string>();
-    if (required) for (const k of Object.keys(required)) knownKeys.add(k);
-    if (optional) for (const k of Object.keys(optional)) knownKeys.add(k);
+  const knownKeys = new Set<string>();
+  for (const [k] of required) knownKeys.add(k);
+  for (const [k] of optional) knownKeys.add(k);
 
-    for (const key of Object.keys(targetProps)) {
-      if (knownKeys.has(key)) continue;
-      const propPath = [...path, key];
-      switch (additional.kind) {
-        case "reject": {
-          const pv = targetProps[key];
-          pushSchemaError(errors, "unknown-property", `Unknown property "${key}"`, propPath, isRef(pv) ? undefined : pv);
-          break;
-        }
-        case "accept":
-          break;
-        case "type":
-          validatePropertyValue(
-            targetProps[key],
-            { eq: additional.typeName },
-            types,
-            propPath,
-            errors,
-            depth
-          );
-          break;
-        case "inline": {
-          const pv = targetProps[key];
-          if (isRef(pv)) {
-            pushSchemaError(errors, "wrong-type", `Expected a value but found a link ${formatRef(pv)}`, propPath);
-          } else {
-            validateConstraint(pv, additional.constraint, types, propPath, errors, depth + 1);
-          }
-          break;
-        }
-      }
+  for (const [key, child] of presentProperties(target)) {
+    if (knownKeys.has(key)) continue;
+    const propPath = [...path, key];
+    switch (additional.kind) {
+      case "reject":
+        pushSchemaError(errors, "unknown-property", `Unknown property "${key}"`, propPath, child);
+        break;
+      case "accept":
+        break;
+      case "type":
+        validatePropertyValue(child, { eq: additional.typeName }, v, propPath, errors, depth);
+        break;
+      case "inline":
+        validateConstraint(child, additional.constraint, v, propPath, errors, depth + 1);
+        break;
     }
   }
 
   // EXCLUSIVE group checks
-  validateExclusiveGroups(required, optional, targetProps, path, errors);
+  validateExclusiveGroups(required, optional, target, path, errors);
 
   // REQUIRES dependency checks
-  validateRequiresDeps(required, optional, targetProps, path, errors);
+  validateRequiresDeps(required, optional, target, path, errors);
 }
 
 /**
@@ -549,63 +493,121 @@ function validateProperties(
  *   - An inline constraint: no eq, has directive properties (VALUE, REQUIRED, etc.)
  */
 function validatePropertyValue(
-  targetPv: MOTLYNode,
-  propDef: MOTLYDataNode,
-  types: ReadonlyMap<string, MOTLYDataNode>,
+  target: MOTLYNode,
+  propDef: MOTLYNode,
+  v: Validation,
   path: string[],
   errors: MOTLYSchemaError[],
   depth: number
 ): void {
-  if (isRef(targetPv)) {
-    pushSchemaError(errors, "wrong-type", `Expected a value but found a link ${formatRef(targetPv)}`, [...path]);
-    return;
-  }
-
   const typeName = typeof propDef.eq === "string" ? propDef.eq : undefined;
   if (typeName) {
-    validateAgainstTypeName(targetPv, typeName, types, path, errors, depth);
+    validateAgainstTypeName(target, typeName, v, path, errors, depth);
     return;
   }
 
   // Inline constraint
-  validateConstraint(targetPv, propDef, types, path, errors, depth + 1);
+  validateConstraint(target, propDef, v, path, errors, depth + 1);
 }
 
 // ── Type resolution ─────────────────────────────────────────────
 
 function validateAgainstTypeName(
-  target: MOTLYDataNode,
+  target: MOTLYNode,
   typeName: string,
-  types: ReadonlyMap<string, MOTLYDataNode>,
+  v: Validation,
+  path: string[],
+  errors: MOTLYSchemaError[],
+  depth: number
+): void {
+  if (v.typeNesting >= MAX_TYPE_NESTING) {
+    pushTooDeep(errors, path, target);
+    return;
+  }
+  v.typeNesting++;
+  resolveTypeName(target, typeName, v, path, errors, depth);
+  v.typeNesting--;
+}
+
+function resolveTypeName(
+  target: MOTLYNode,
+  typeName: string,
+  v: Validation,
   path: string[],
   errors: MOTLYSchemaError[],
   depth: number
 ): void {
   // Array type: "string[]", "TypeName[]"
   if (typeName.endsWith("[]")) {
-    validateArrayType(target, typeName.slice(0, -2), types, path, errors, depth);
+    validateArrayType(target, typeName.slice(0, -2), v, path, errors, depth);
     return;
   }
 
-  const typeDef = types.get(typeName);
+  const typeDef = v.types.get(typeName);
   if (!typeDef) {
     pushSchemaError(errors, "invalid-schema", `Unknown type "${typeName}" in schema`, [...path], target);
     return;
   }
 
-  // Union shorthand at TYPES level: TypeName = [TypeA, TypeB]
-  if (Array.isArray(typeDef.eq)) {
-    validateOneOfArray(target, typeDef.eq, types, path, errors, depth);
+  if (refersToItself(typeName, v)) {
+    pushSchemaError(errors, "invalid-schema", selfReference(typeName), [...path], target);
     return;
   }
 
-  validateConstraint(target, typeDef, types, path, errors, depth + 1);
+  // Union shorthand at TYPES level: TypeName = [TypeA, TypeB]
+  if (Array.isArray(typeDef.eq)) {
+    validateOneOfArray(target, typeDef.eq, v, path, errors, depth);
+    return;
+  }
+
+  validateConstraint(target, typeDef, v, path, errors, depth + 1);
+}
+
+/**
+ * Whether trying a node against typeName can lead, through union members
+ * alone, to trying the same node against typeName again. Such a type can
+ * never be decided, whatever the node holds.
+ */
+function refersToItself(typeName: string, v: Validation): boolean {
+  let answer = v.selfReferential.get(typeName);
+  if (answer === undefined) {
+    answer = false;
+    const reached = new Set<string>();
+    const pending = unionMemberNames(typeName, v.types);
+    let name: string | undefined;
+    while (!answer && (name = pending.pop()) !== undefined) {
+      if (name === typeName) {
+        answer = true;
+      } else if (!reached.has(name)) {
+        reached.add(name);
+        for (const member of unionMemberNames(name, v.types)) pending.push(member);
+      }
+    }
+    v.selfReferential.set(typeName, answer);
+  }
+  return answer;
+}
+
+/**
+ * The type names a named union tries on the node itself. An array type
+ * member tries the node's elements instead, so it is left out.
+ */
+function unionMemberNames(typeName: string, types: ReadonlyMap<string, MOTLYNode>): string[] {
+  const typeDef = types.get(typeName);
+  if (!typeDef || typeName.endsWith("[]")) return [];
+  const members = Array.isArray(typeDef.eq) ? typeDef.eq : getDirective(typeDef, "ONEOF")?.eq;
+  if (!Array.isArray(members)) return [];
+  const names: string[] = [];
+  for (const ref of members) {
+    if (typeof ref.eq === "string" && !ref.eq.endsWith("[]")) names.push(ref.eq);
+  }
+  return names;
 }
 
 function validateArrayType(
-  target: MOTLYDataNode,
+  target: MOTLYNode,
   innerType: string,
-  types: ReadonlyMap<string, MOTLYDataNode>,
+  v: Validation,
   path: string[],
   errors: MOTLYSchemaError[],
   depth: number
@@ -616,22 +618,18 @@ function validateArrayType(
   }
 
   for (let i = 0; i < target.eq.length; i++) {
-    const elemPath = [...path, `[${i}]`];
-    const elemPv = target.eq[i];
-    if (isRef(elemPv)) {
-      pushSchemaError(errors, "wrong-type", `Expected ${innerType}, got link ${formatRef(elemPv)}`, elemPath);
-    } else {
-      validateAgainstTypeName(elemPv, innerType, types, elemPath, errors, depth);
-    }
+    const element = target.eq[i];
+    if (!isPresent(element)) continue;
+    validateAgainstTypeName(element, innerType, v, [...path, `[${i}]`], errors, depth);
   }
 }
 
 // ── Union validation ────────────────────────────────────────────
 
 function validateOneOfArray(
-  target: MOTLYDataNode,
+  target: MOTLYNode,
   typeRefs: MOTLYNode[],
-  types: ReadonlyMap<string, MOTLYDataNode>,
+  v: Validation,
   path: string[],
   errors: MOTLYSchemaError[],
   depth: number
@@ -641,13 +639,11 @@ function validateOneOfArray(
   let bestBranch: string | undefined;
 
   for (const ref of typeRefs) {
-    if (isRef(ref)) continue;
     const name = typeof ref.eq === "string" ? ref.eq : undefined;
     if (!name) continue;
     typeNames.push(name);
 
-    const trialErrors: MOTLYSchemaError[] = [];
-    validateAgainstTypeName(target, name, types, path, trialErrors, depth);
+    const trialErrors = unionTrial(target, name, v, path, depth);
     if (trialErrors.length === 0) return; // matches this branch
 
     if (!bestErrors || trialErrors.length < bestErrors.length) {
@@ -665,23 +661,41 @@ function validateOneOfArray(
   pushSchemaError(errors, "wrong-type", msg, [...path], target);
 }
 
+function unionTrial(
+  target: MOTLYNode,
+  typeName: string,
+  v: Validation,
+  path: string[],
+  depth: number
+): MOTLYSchemaError[] {
+  let trials = v.unionTrials.get(target);
+  if (!trials) {
+    trials = new Map();
+    v.unionTrials.set(target, trials);
+  }
+  const key = `${depth} ${typeName}`;
+  let trialErrors = trials.get(key);
+  if (!trialErrors) {
+    trialErrors = [];
+    validateAgainstTypeName(target, typeName, v, path, trialErrors, depth);
+    trials.set(key, trialErrors);
+  }
+  return trialErrors;
+}
+
 // ── Metadata validation ─────────────────────────────────────────
 
 function validateExclusiveGroups(
-  required: Record<string, MOTLYNode> | undefined,
-  optional: Record<string, MOTLYNode> | undefined,
-  targetProps: Record<string, MOTLYNode> | undefined,
+  required: [string, MOTLYNode][],
+  optional: [string, MOTLYNode][],
+  target: MOTLYNode,
   path: string[],
   errors: MOTLYSchemaError[]
 ): void {
-  if (!targetProps) return;
-
   const groups = new Map<string, string[]>();
 
-  function collect(propDefs: Record<string, MOTLYNode> | undefined) {
-    if (!propDefs) return;
-    for (const [key, pv] of Object.entries(propDefs)) {
-      if (isRef(pv)) continue;
+  function collect(propDefs: [string, MOTLYNode][]) {
+    for (const [key, pv] of propDefs) {
       const exclusive = getDirective(pv, "EXCLUSIVE");
       if (!exclusive) continue;
 
@@ -689,9 +703,7 @@ function validateExclusiveGroups(
       if (typeof exclusive.eq === "string") {
         groupNames = [exclusive.eq];
       } else if (Array.isArray(exclusive.eq)) {
-        groupNames = exclusive.eq
-          .filter((e): e is MOTLYDataNode => !isRef(e))
-          .map((e) => String(e.eq));
+        groupNames = exclusive.eq.map((e) => String(e.eq));
       } else {
         continue;
       }
@@ -708,7 +720,7 @@ function validateExclusiveGroups(
   collect(optional);
 
   for (const [group, members] of groups) {
-    const present = members.filter((m) => getProperty(targetProps, m) !== undefined);
+    const present = members.filter((m) => presentProperty(target, m) !== undefined);
     if (present.length > 1) {
       pushSchemaError(errors, "exclusive-violation", `Properties [${present.join(", ")}] are mutually exclusive (group "${group}")`, [...path]);
     }
@@ -716,27 +728,22 @@ function validateExclusiveGroups(
 }
 
 function validateRequiresDeps(
-  required: Record<string, MOTLYNode> | undefined,
-  optional: Record<string, MOTLYNode> | undefined,
-  targetProps: Record<string, MOTLYNode> | undefined,
+  required: [string, MOTLYNode][],
+  optional: [string, MOTLYNode][],
+  target: MOTLYNode,
   path: string[],
   errors: MOTLYSchemaError[]
 ): void {
-  if (!targetProps) return;
-
-  function check(propDefs: Record<string, MOTLYNode> | undefined) {
-    if (!propDefs) return;
-    for (const [key, pv] of Object.entries(propDefs)) {
-      if (isRef(pv)) continue;
-      if (getProperty(targetProps, key) === undefined) continue; // property not present
+  function check(propDefs: [string, MOTLYNode][]) {
+    for (const [key, pv] of propDefs) {
+      if (presentProperty(target, key) === undefined) continue; // property not present
       const requires = getDirective(pv, "REQUIRES");
       if (!requires || !Array.isArray(requires.eq)) continue;
 
       for (const req of requires.eq) {
-        if (isRef(req)) continue;
         const reqName = typeof req.eq === "string" ? req.eq : undefined;
         if (!reqName) continue;
-        if (getProperty(targetProps, reqName) === undefined) {
+        if (presentProperty(target, reqName) === undefined) {
           pushSchemaError(errors, "requires-violation", `Property "${key}" requires "${reqName}" to be present`, [...path, key]);
         }
       }

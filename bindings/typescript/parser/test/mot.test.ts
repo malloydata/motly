@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { MOTLYSession } from "../build/parser/src/index";
+import { MOTLYSession, Mot, MotValue, MotFactory } from "../build/parser/src/index";
 
 function mot(source: string, env?: Record<string, string | undefined>) {
   const s = new MOTLYSession();
@@ -344,17 +344,29 @@ describe("Mot", () => {
   });
 
   describe("references", () => {
-    it("resolves absolute $ref", () => {
-      const m = mot("defaults { color = red }\ntheme = $defaults");
+    it("a copy with := carries the properties", () => {
+      const m = mot("defaults { color = red }\ntheme := $defaults");
       assert.equal(m.get("theme", "color").text(), "red");
     });
 
-    it("resolves chained $ref", () => {
-      const m = mot("a { x = 1 }\nb = $a\nc = $b");
+    it("a value copy with = takes only the value", () => {
+      const m = mot("a = 1 { x = 2 }\nb = $a");
+      assert.equal(m.get("b").numeric(), 1);
+      assert.equal(m.get("b", "x").exists, false);
+    });
+
+    it("a copy of a copy", () => {
+      const m = mot("a { x = 1 }\nb := $a\nc := $b");
       assert.equal(m.get("c", "x").numeric(), 1);
     });
 
-    it("resolves deep ref path", () => {
+    it("a copy does not see later writes to its source", () => {
+      const m = mot("a { x = 1 }\nb := $a\na.x = 2");
+      assert.equal(m.get("a", "x").numeric(), 2);
+      assert.equal(m.get("b", "x").numeric(), 1);
+    });
+
+    it("copies through a deep path", () => {
       const m = mot("config { db { host = localhost } }\ndbhost = $config.db.host");
       assert.equal(m.get("dbhost").text(), "localhost");
     });
@@ -369,106 +381,67 @@ describe("Mot", () => {
       assert.equal(m.get("a", "b", "ref").text(), "root_x");
     });
 
-    it("resolves ref inside array element", () => {
-      const m = mot("target = hello\nlist = [$target]");
-      const vals = m.get("list").values();
-      assert.ok(vals);
-      assert.equal(vals[0].text(), "hello");
+    it("copies a reference written as an array element", () => {
+      const m = mot("target = hello\nlist = [$target, world]");
+      assert.deepStrictEqual(m.get("list").texts(), ["hello", "world"]);
     });
 
-    it("resolves multi-segment absolute ref to a chained relative ref", () => {
+    it("copies a value that was itself made by a relative reference", () => {
       const m = mot("a { y = found\n b { c = $^.y } }\nalias = $a.b.c");
       assert.equal(m.get("alias").text(), "found");
     });
 
-    it("unresolved ref returns Undefined Mot", () => {
+    it("an unresolved reference writes nothing", () => {
       const m = mot("a = $nonexistent");
       assert.equal(m.get("a").exists, false);
     });
 
-    it("$^ alone references parent node", () => {
-      const m = mot("parent { x = 1\n inner { ref = $^ } }");
-      // $^ from inner points to parent, which has x=1
+    it("$^ alone names the enclosing node as it stands", () => {
+      const m = mot("parent { x = 1\n inner { ref := $^ } }");
       assert.equal(m.get("parent", "inner", "ref", "x").numeric(), 1);
+      assert.equal(m.get("parent", "inner", "ref", "inner").exists, true);
     });
 
-    it("$^ clone copies parent scope", () => {
-      const m = mot("parent { a = 1\n child { clone := $^ } }");
-      // clone := $^ from child clones parent
-      assert.equal(m.get("parent", "child", "clone", "a").numeric(), 1);
-    });
-
-    it("^ ref that escapes root returns Undefined Mot", () => {
+    it("^ ref that climbs above the root writes nothing", () => {
       const m = mot("a = $^.x");
       assert.equal(m.get("a").exists, false);
     });
 
-    it("pure circular refs (no backing node) become Undefined Mot", () => {
+    it("references to each other both fail", () => {
       const m = mot("a = $b\nb = $a");
       assert.equal(m.get("a").exists, false);
       assert.equal(m.get("b").exists, false);
     });
 
-    it("circular refs with a backing node share Mot instances", () => {
-      const m = mot("a { x = 1 }\na.ref = $b\nb = $a");
-      assert.equal(m.get("a", "x").numeric(), 1);
-      assert.equal(m.get("b", "x").numeric(), 1);
-      // b → $a → concrete node with x=1, ref pointing back to b
-      assert.equal(m.get("b", "ref", "x").numeric(), 1);
+    it("a reference to something written later fails", () => {
+      const m = mot("ref = $target\ntarget = hello");
+      assert.equal(m.get("ref").exists, false);
+      assert.equal(m.get("target").text(), "hello");
+    });
+
+    it("a later parse copies from an earlier one", () => {
+      const s = new MOTLYSession();
+      s.parse("target { val = found }");
+      s.parse("ref := $target");
+      const m = s.finish().getMot();
+      assert.equal(m.get("ref", "val").text(), "found");
+    });
+
+    it("an include brings in the properties", () => {
+      const m = mot("base { host = h  port = 1 }\nconn { $base  port = 2 }");
+      assert.equal(m.get("conn", "host").text(), "h");
+      assert.equal(m.get("conn", "port").numeric(), 2);
+    });
+
+    it("a deleted property is not copied", () => {
+      const m = mot("base { host = h  port = 1 }\n-base.port\nconn := $base");
+      assert.equal(m.get("conn", "host").text(), "h");
+      assert.equal(m.get("conn", "port").exists, false);
     });
 
     it("resolves backtick-quoted ^ property via relative ref", () => {
       const m = mot("a { `^` = 7\n b { y = $^.`^` } }");
       assert.equal(m.get("a", "b", "y").numeric(), 7);
-    });
-  });
-
-  describe("forward references", () => {
-    it("forward link resolves through Mot", () => {
-      const m = mot("ref = $target\ntarget = hello");
-      assert.equal(m.get("ref").text(), "hello");
-    });
-
-    it("forward clone copies target defined later", () => {
-      const m = mot("copy := $thing\nthing { x = 1  y = 2 }");
-      assert.equal(m.get("copy", "x").numeric(), 1);
-      assert.equal(m.get("copy", "y").numeric(), 2);
-    });
-
-    it("writes after forward clone override cloned values", () => {
-      const m = mot("x := $y\nx.z = 99\ny { z = 0 }");
-      assert.equal(m.get("x", "z").numeric(), 99);
-      assert.equal(m.get("y", "z").numeric(), 0);
-    });
-
-    it("multiple forward refs in one file", () => {
-      const m = mot("r1 := $t1\nr2 := $t2\nt1 { x = 1 }\nt2 { y = 2 }");
-      assert.equal(m.get("r1", "x").numeric(), 1);
-      assert.equal(m.get("r2", "y").numeric(), 2);
-    });
-
-    it("forward link across multi-parse session", () => {
-      const s = new MOTLYSession();
-      s.parse("ref = $target");
-      s.parse("target { val = found }");
-      const m = s.finish().getMot();
-      assert.equal(m.get("ref", "val").text(), "found");
-    });
-
-    it("forward clone with specialization replaces properties", () => {
-      const m = mot("copy := $thing { x = 99 }\nthing { x = 1  y = 2 }");
-      assert.equal(m.get("copy", "x").numeric(), 99);
-      assert.equal(m.get("copy", "y").exists, false);
-    });
-
-    it("circular clones produce circular-reference error", () => {
-      const s = new MOTLYSession();
-      s.parse("a := $b\nb := $a");
-      const result = s.finish();
-      assert.equal(result.errors.length, 1);
-      assert.equal(result.errors[0].code, "circular-reference");
-      assert.ok(result.errors[0].message.includes("a"));
-      assert.ok(result.errors[0].message.includes("b"));
     });
   });
 
@@ -530,6 +503,58 @@ describe("Mot", () => {
       const s = new MOTLYSession();
       s.dispose();
       assert.throws(() => s.finish(), /disposed/);
+    });
+  });
+
+  describe("factory", () => {
+    class Counted extends MotValue<Counted> {
+      reads = 0;
+      label(): string | undefined {
+        this.reads++;
+        return this.text();
+      }
+    }
+    const countedFactory: MotFactory<Counted> = {
+      createMot: (value, properties) => new Counted(value, properties),
+      undefinedMot: new Counted(undefined, new Map(), false),
+    };
+    const finish = (source: string) => {
+      const s = new MOTLYSession();
+      s.parse(source);
+      return s.finish();
+    };
+
+    it("builds every node with the factory it is given", () => {
+      const root: Counted = finish("a = x { b = y }").getMot({ factory: countedFactory });
+      const a = root.get("a");
+      assert.ok(root instanceof Counted);
+      assert.ok(a instanceof Counted);
+      assert.ok(a.get("b") instanceof Counted);
+      assert.equal(a.label(), "x");
+      assert.equal(a.reads, 1);
+    });
+
+    it("passes the environment to a factory-built view", () => {
+      const root = finish("k = @env.K").getMot({ factory: countedFactory, env: { K: "v" } });
+      const k = root.get("k");
+      assert.ok(k instanceof Counted);
+      assert.equal(k.label(), "v");
+    });
+
+    it("returns a plain Mot when it is given no factory", () => {
+      const plain: Mot = finish("a = x").getMot();
+      assert.equal(plain.get("a").text(), "x");
+      assert.ok(!(plain instanceof Counted));
+    });
+
+    it("does not compile when asked for a type with no factory to build it", () => {
+      const result = finish("a = x");
+      // @ts-expect-error a custom Mot type needs a factory
+      const untyped: Counted = result.getMot<Counted>();
+      // @ts-expect-error a custom Mot type needs a factory, even with an env
+      const withEnv: Counted = result.getMot<Counted>({ env: {} });
+      assert.ok(!(untyped instanceof Counted));
+      assert.ok(!(withEnv instanceof Counted));
     });
   });
 });

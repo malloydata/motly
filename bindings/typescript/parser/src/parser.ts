@@ -3,19 +3,38 @@ import {
   ScalarValue,
   TagValue,
   ArrayElement,
+  Reference,
   RefPathSegment,
   Span,
   Position,
+  MAX_DEPTH,
 } from "./ast";
 import { MOTLYError } from "../../interface/src/types";
 
+type ParseErrorCode = "tag-parse-syntax-error" | "nesting-too-deep";
+
+const INCLUDE_FOLLOWED =
+  "Nothing can follow a reference written as a statement: on its own it includes " +
+  "that node's properties. To write to the node, write its name without the '$'.";
+
 class Parser {
   private input: string;
+  private parseId: number;
   private pos: number;
+  /** Offset at which each line starts, ascending; line 0 starts at 0. */
+  private lineStarts: number[];
+  /** How many `{ ... }` blocks and `[ ... ]` arrays enclose `pos`. */
+  private nesting: number;
 
-  constructor(input: string) {
+  constructor(input: string, parseId: number) {
     this.input = input;
+    this.parseId = parseId;
     this.pos = 0;
+    this.nesting = 0;
+    this.lineStarts = [0];
+    for (let i = input.indexOf("\n"); i !== -1; i = input.indexOf("\n", i + 1)) {
+      this.lineStarts.push(i + 1);
+    }
   }
 
   // ── Helpers ──────────────────────────────────────────────────────
@@ -50,11 +69,19 @@ class Parser {
   }
 
   private position(): Position {
-    const consumed = this.input.substring(0, this.pos);
-    const line = (consumed.match(/\n/g) || []).length;
-    const lastNewline = consumed.lastIndexOf("\n");
-    const column = this.pos - (lastNewline === -1 ? 0 : lastNewline + 1);
-    return { line, column, offset: this.pos };
+    return this.positionAt(this.pos);
+  }
+
+  private positionAt(offset: number): Position {
+    const starts = this.lineStarts;
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return { line: lo, column: offset - starts[lo], offset };
   }
 
   private errorPoint(message: string): MOTLYError {
@@ -62,18 +89,32 @@ class Parser {
     return {
       code: "tag-parse-syntax-error",
       message,
+      parseId: this.parseId,
       begin: pos,
-      end: pos,
+      end: { ...pos },
     };
   }
 
-  private errorSpan(message: string, begin: Position): MOTLYError {
+  private errorSpan(
+    message: string,
+    begin: Position,
+    code: ParseErrorCode = "tag-parse-syntax-error"
+  ): MOTLYError {
     return {
-      code: "tag-parse-syntax-error",
+      code,
       message,
+      parseId: this.parseId,
       begin,
       end: this.position(),
     };
+  }
+
+  /** Count one more level of nesting for the bracket at `bracket`, just consumed. */
+  private enterNesting(bracket: Position): void {
+    this.nesting++;
+    if (this.nesting > MAX_DEPTH) {
+      throw this.errorSpan(`Nesting deeper than ${MAX_DEPTH} levels`, bracket, "nesting-too-deep");
+    }
   }
 
   // ── Whitespace & Comments ───────────────────────────────────────
@@ -128,36 +169,60 @@ class Parser {
   private parseStatement(): Statement {
     const begin = this.position();
 
-    // -... (clearAll)
     if (this.startsWith("-...")) {
       this.advance(4);
       return { kind: "clearAll", span: { begin, end: this.position() } };
     }
 
-    // -name (define deleted)
+    if (this.peekChar() === "$") {
+      // A `$` starts a word: one that runs on from a bare character is a mistake.
+      if (this.pos > 0 && isBareChar(this.input[this.pos - 1])) {
+        throw this.errorPoint(
+          "'$' cannot follow a letter, digit or underscore; quote a value that contains '$'"
+        );
+      }
+      const ref = this.parseReference();
+      const end = this.position();
+      // Refused here, so the error can say why, rather than at the start of a
+      // statement that cannot begin with `=`, `:` or `{`.
+      this.skipWs();
+      const next = this.peekChar();
+      if (next === "=" || next === ":" || next === "{") {
+        throw this.errorPoint(INCLUDE_FOLLOWED);
+      }
+      return { kind: "include", ref, span: { begin, end } };
+    }
+
     if (this.peekChar() === "-") {
       this.advance(1);
       const path = this.parsePropName();
       return { kind: "define", path, deleted: true, span: { begin, end: this.position() } };
     }
 
-    // Parse the property path
+    const first = this.peekChar();
+    if (first === "}" || first === "]") {
+      throw this.errorPoint(`'${first}' has no '${first === "}" ? "{" : "["}' before it to close`);
+    }
+    if (first !== undefined && first !== "`" && !isBareChar(first)) {
+      const shown = String.fromCodePoint(this.input.codePointAt(this.pos) ?? 0);
+      throw this.errorPoint(`'${shown}' cannot start a name; put a name that has other characters in backticks`);
+    }
     const path = this.parsePropName();
+    const pathEnd = this.position();
     this.skipWs();
 
     const ch = this.peekChar();
 
-    // Check := first (MUST check before : alone)
     if (ch === ":" && this.startsWith(":=")) {
       this.advance(2);
       this.skipWs();
-      const value = this.parseEqValue();
+      const { value, end } = this.parseEqValue();
       this.skipWs();
       if (this.peekChar() === "{") {
         const props = this.parsePropertiesBlock();
         return { kind: "assignBoth", path, value, properties: props, span: { begin, end: this.position() } };
       }
-      return { kind: "assignBoth", path, value, properties: null, span: { begin, end: this.position() } };
+      return { kind: "assignBoth", path, value, properties: null, span: { begin, end } };
     }
 
     if (ch === "=") {
@@ -170,17 +235,15 @@ class Parser {
         );
       }
 
-      // = value
-      const value = this.parseEqValue();
+      const { value, end } = this.parseEqValue();
       this.skipWs();
 
-      // Optional { props } block (MERGE semantics)
       if (this.peekChar() === "{") {
         const props = this.parsePropertiesBlock();
         return { kind: "setEq", path, value, properties: props, span: { begin, end: this.position() } };
       }
 
-      return { kind: "setEq", path, value, properties: null, span: { begin, end: this.position() } };
+      return { kind: "setEq", path, value, properties: null, span: { begin, end } };
     }
 
     if (ch === ":") {
@@ -195,7 +258,7 @@ class Parser {
       return { kind: "updateProperties", path, properties: props, span: { begin, end: this.position() } };
     }
 
-    return { kind: "define", path, deleted: false, span: { begin, end: this.position() } };
+    return { kind: "define", path, deleted: false, span: { begin, end: pathEnd } };
   }
 
   // ── Property Name (dotted path) ─────────────────────────────────
@@ -212,22 +275,26 @@ class Parser {
 
   private parseIdentifier(): string {
     if (this.peekChar() === "`") {
-      return this.parseBacktickString();
+      return this.parseEscaped("`", "A name in backticks must end on the line it starts on. Close it with `.");
     }
     return this.parseBareString();
   }
 
   // ── Values ──────────────────────────────────────────────────────
 
-  private parseEqValue(allowArrays = true): TagValue {
-    const ch = this.peekChar();
-    if (allowArrays && ch === "[") return { kind: "array", elements: this.parseArray() };
+  /** A value, and the position just past its last character. */
+  private parseEqValue(): { value: TagValue; end: Position } {
     if (this.startsWith("<<<")) {
-      return {
-        kind: "scalar",
-        value: { kind: "string", value: this.parseHeredoc() },
-      };
+      const { text, end } = this.parseHeredoc();
+      return { value: { kind: "scalar", value: { kind: "string", value: text } }, end };
     }
+    const value = this.parseValueToken();
+    return { value, end: this.position() };
+  }
+
+  private parseValueToken(): TagValue {
+    const ch = this.peekChar();
+    if (ch === "[") return { kind: "array", elements: this.parseArray() };
     if (ch === "@")
       return { kind: "scalar", value: this.parseAtValue() };
     if (ch === "$")
@@ -236,12 +303,12 @@ class Parser {
       if (this.startsWith('"""')) {
         return {
           kind: "scalar",
-          value: { kind: "string", value: this.parseTripleString() },
+          value: { kind: "string", value: this.parseEscaped('"""', "Unterminated triple-quoted string") },
         };
       }
       return {
         kind: "scalar",
-        value: { kind: "string", value: this.parseDoubleQuotedString() },
+        value: { kind: "string", value: this.parseEscaped('"', 'A string in double quotes must end on the line it starts on. Close it with ", or use """ for text that spans lines.') },
       };
     }
     if (ch === "'") {
@@ -250,19 +317,16 @@ class Parser {
           kind: "scalar",
           value: {
             kind: "string",
-            value: this.parseTripleSingleQuotedString(),
+            value: this.parseRaw("'''", "Unterminated triple-single-quoted string"),
           },
         };
       }
       return {
         kind: "scalar",
-        value: { kind: "string", value: this.parseSingleQuotedString() },
+        value: { kind: "string", value: this.parseRaw("'", "A string in single quotes must end on the line it starts on. Close it with ', or use ''' for text that spans lines.") },
       };
     }
-    if (
-      ch !== undefined &&
-      (ch === "-" || (ch >= "0" && ch <= "9") || ch === ".")
-    ) {
+    if (ch !== undefined && (ch === "-" || isDigit(ch) || ch === ".")) {
       return this.parseNumberOrString();
     }
     if (ch !== undefined && isBareChar(ch)) {
@@ -296,7 +360,7 @@ class Parser {
       return { kind: "env", name };
     }
     const ch = this.peekChar();
-    if (ch !== undefined && ch >= "0" && ch <= "9") {
+    if (ch !== undefined && isDigit(ch)) {
       return this.parseDate(begin);
     }
     // Consume the bad token for a better span
@@ -318,223 +382,139 @@ class Parser {
   }
 
   private parseDate(begin: Position): ScalarValue {
-    const start = this.pos;
-    // YYYY-MM-DD
-    this.consumeDigits(4, begin);
-    this.expectChar("-");
-    this.consumeDigits(2, begin);
-    this.expectChar("-");
-    this.consumeDigits(2, begin);
+    const year = this.consumeDigits(4, begin, DATE_FORM);
+    if (!this.eatChar("-")) throw this.errorPoint(DATE_FORM);
+    const month = this.consumeDigits(2, begin, DATE_FORM);
+    if (!this.eatChar("-")) throw this.errorPoint(DATE_FORM);
+    const day = this.consumeDigits(2, begin, DATE_FORM);
+    if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) {
+      throw this.errorSpan("Date does not exist", begin);
+    }
 
-    // Optional time part: T HH:MM
+    let hour = 0;
+    let minute = 0;
+    let second = 0;
+    let millisecond = 0;
+    let offsetMinutes = 0;
     if (this.peekChar() === "T") {
       this.advance(1);
-      this.consumeDigits(2, begin);
-      this.expectChar(":");
-      this.consumeDigits(2, begin);
+      hour = this.consumeDigits(2, begin, TIME_FORM);
+      if (!this.eatChar(":")) throw this.errorPoint(TIME_FORM);
+      minute = this.consumeDigits(2, begin, TIME_FORM);
+      if (hour > 23 || minute > 59) {
+        throw this.errorSpan("Time does not exist", begin);
+      }
 
-      // Optional :SS
       if (this.peekChar() === ":") {
         this.advance(1);
-        this.consumeDigits(2, begin);
+        second = this.consumeDigits(2, begin, TIME_FORM);
+        if (second > 59) {
+          throw this.errorSpan("Time does not exist", begin);
+        }
 
-        // Optional .fractional
         if (this.peekChar() === ".") {
           this.advance(1);
           const fracStart = this.pos;
-          while (
-            this.pos < this.input.length &&
-            this.input[this.pos] >= "0" &&
-            this.input[this.pos] <= "9"
-          ) {
-            this.pos++;
+          const fracEnd = this.digitsEnd(fracStart);
+          if (fracEnd === fracStart) {
+            throw this.errorSpan(TIME_FORM, begin);
           }
-          if (this.pos === fracStart) {
-            throw this.errorSpan(
-              "Expected fractional digits in date",
-              begin
-            );
-          }
+          // A Date holds whole milliseconds: digits past the third are dropped.
+          millisecond = Number(this.input.substring(fracStart, fracEnd).padEnd(3, "0").slice(0, 3));
+          this.pos = fracEnd;
         }
       }
 
-      // Optional timezone: Z or +/-HH:MM or +/-HHMM
       const tzCh = this.peekChar();
       if (tzCh === "Z") {
         this.advance(1);
       } else if (tzCh === "+" || tzCh === "-") {
         this.advance(1);
-        this.consumeDigits(2, begin);
+        const zoneHour = this.consumeDigits(2, begin, TIME_FORM);
         if (this.peekChar() === ":") {
           this.advance(1);
         }
-        this.consumeDigits(2, begin);
+        const zoneMinute = this.consumeDigits(2, begin, TIME_FORM);
+        if (zoneHour > 23 || zoneMinute > 59) {
+          throw this.errorSpan("Time zone offset does not exist", begin);
+        }
+        offsetMinutes = (tzCh === "+" ? 1 : -1) * (zoneHour * 60 + zoneMinute);
       }
     }
 
-    const dateStr = this.input.substring(start, this.pos);
-    return { kind: "date", value: dateStr };
+    if (this.isBareCharAt(0)) {
+      throw this.errorSpan("A date cannot run straight into a letter, digit or underscore; put a space after it", begin);
+    }
+
+    // A date or time written without an offset is in UTC.
+    const time = utcTime(year, month, day, hour, minute, second, millisecond) - offsetMinutes * 60_000;
+    return { kind: "date", time };
   }
 
-  private consumeDigits(count: number, begin: Position): void {
+  /** Consume exactly `count` digits and return their value; `form` is the error if they are not there. */
+  private consumeDigits(count: number, begin: Position, form: string): number {
+    let value = 0;
     for (let i = 0; i < count; i++) {
       const ch = this.peekChar();
-      if (ch === undefined || ch < "0" || ch > "9") {
-        throw this.errorSpan("Expected digit", begin);
+      if (ch === undefined || !isDigit(ch)) {
+        throw this.errorSpan(form, begin);
       }
+      value = value * 10 + (ch.charCodeAt(0) - 0x30);
       this.advance(1);
     }
+    return value;
+  }
+
+  /** The offset just past the run of digits that starts at `from`. */
+  private digitsEnd(from: number): number {
+    let i = from;
+    while (i < this.input.length && isDigit(this.input[i])) i++;
+    return i;
   }
 
   // ── Numbers ─────────────────────────────────────────────────────
 
-  /** Consume an optional `[eE][+-]?digits` exponent. Throws if `e`/`E` has no digits. */
-  private parseOptionalExponent(begin: Position): void {
-    const expCh = this.peekChar();
-    if (expCh !== "e" && expCh !== "E") return;
-    this.advance(1);
-    const signCh = this.peekChar();
-    if (signCh === "+" || signCh === "-") this.advance(1);
-    const expStart = this.pos;
-    while (
-      this.pos < this.input.length &&
-      this.input[this.pos] >= "0" &&
-      this.input[this.pos] <= "9"
-    ) {
-      this.advance(1);
-    }
-    if (this.pos === expStart) {
-      throw this.errorSpan("Expected exponent digits", begin);
-    }
-  }
-
+  /**
+   * A value that starts with `-`, a digit or `.`: a number if one fits here,
+   * otherwise a bare string, which can only start with a digit.
+   */
   private parseNumberOrString(): TagValue {
     const start = this.pos;
-    const begin = this.position();
-
-    const hasMinus = this.peekChar() === "-";
-    if (hasMinus) this.advance(1);
-
-    let hasIntDigits = false;
-    let hasDot = false;
-
-    // Integer part
-    while (
-      this.pos < this.input.length &&
-      this.input[this.pos] >= "0" &&
-      this.input[this.pos] <= "9"
-    ) {
-      hasIntDigits = true;
-      this.advance(1);
+    const end = this.numberEnd(start);
+    if (end !== undefined) {
+      this.pos = end;
+      if (this.input[end] === ".") throw this.errorPoint("A number cannot end with '.'");
+      return { kind: "scalar", value: { kind: "number", value: Number(this.input.substring(start, end)) } };
     }
-
-    // Decimal point
-    if (this.peekChar() === ".") {
-      hasDot = true;
-      this.advance(1);
-      const fracStart = this.pos;
-      while (
-        this.pos < this.input.length &&
-        this.input[this.pos] >= "0" &&
-        this.input[this.pos] <= "9"
-      ) {
-        this.advance(1);
-      }
-      if (this.pos === fracStart) {
-        this.pos = start;
-        return this.parseIntegerOrBare(start, hasMinus);
-      }
+    if (isDigit(this.input[start])) {
+      return { kind: "scalar", value: { kind: "string", value: this.parseBareString() } };
     }
-
-    if (!hasIntDigits && !hasDot) {
-      this.pos = start;
-      if (hasMinus) {
-        throw this.errorPoint("Expected a value");
-      }
-      return {
-        kind: "scalar",
-        value: { kind: "string", value: this.parseBareString() },
-      };
-    }
-
-    this.parseOptionalExponent(begin);
-
-    // Make sure the number isn't followed by bare-string characters
-    const nextCh = this.peekChar();
-    if (
-      nextCh !== undefined &&
-      isBareChar(nextCh) &&
-      !(nextCh >= "0" && nextCh <= "9")
-    ) {
-      this.pos = start;
-      if (hasMinus) {
-        throw this.errorPoint("Expected a value");
-      }
-      return {
-        kind: "scalar",
-        value: { kind: "string", value: this.parseBareString() },
-      };
-    }
-
-    const fullStr = this.input.substring(start, this.pos);
-    const n = parseFloat(fullStr);
-    if (isNaN(n)) {
-      throw this.errorSpan(`Invalid number: ${fullStr}`, begin);
-    }
-
-    return { kind: "scalar", value: { kind: "number", value: n } };
+    throw this.errorPoint("Expected a value");
   }
 
-  private parseIntegerOrBare(start: number, hasMinus: boolean): TagValue {
-    this.pos = start;
-    const begin = this.position();
-    if (hasMinus) this.advance(1);
-
-    const digitStart = this.pos;
-    while (
-      this.pos < this.input.length &&
-      this.input[this.pos] >= "0" &&
-      this.input[this.pos] <= "9"
-    ) {
-      this.advance(1);
+  /**
+   * Where the grammar's NUMBER that starts at `start` ends, or `undefined` if
+   * none fits there. An `e` not followed by exponent digits is not part of
+   * the number, and then, being a bare character, keeps it from being one.
+   */
+  private numberEnd(start: number): number | undefined {
+    const input = this.input;
+    const digitsStart = input[start] === "-" ? start + 1 : start;
+    let end = this.digitsEnd(digitsStart);
+    if (input[end] === ".") {
+      const fracEnd = this.digitsEnd(end + 1);
+      if (fracEnd > end + 1) end = fracEnd;
     }
+    if (end === digitsStart) return undefined;
 
-    if (this.pos === digitStart) {
-      this.pos = start;
-      if (hasMinus) {
-        throw this.errorPoint("Expected a value");
-      }
-      return {
-        kind: "scalar",
-        value: { kind: "string", value: this.parseBareString() },
-      };
+    if (input[end] === "e" || input[end] === "E") {
+      let expStart = end + 1;
+      if (input[expStart] === "+" || input[expStart] === "-") expStart++;
+      const expEnd = this.digitsEnd(expStart);
+      if (expEnd > expStart) end = expEnd;
     }
-
-    // Check if followed by bare chars
-    if (!hasMinus) {
-      const ch = this.peekChar();
-      if (
-        ch !== undefined &&
-        isBareChar(ch) &&
-        !(ch >= "0" && ch <= "9")
-      ) {
-        this.pos = start;
-        return {
-          kind: "scalar",
-          value: { kind: "string", value: this.parseBareString() },
-        };
-      }
-    }
-
-    this.parseOptionalExponent(begin);
-
-    const fullStr = this.input.substring(start, this.pos);
-    const n = parseFloat(fullStr);
-    if (isNaN(n)) {
-      throw this.errorSpan(`Invalid number: ${fullStr}`, begin);
-    }
-
-    return { kind: "scalar", value: { kind: "number", value: n } };
+    if (end < input.length && isBareChar(input[end])) return undefined;
+    return end;
   }
 
   // ── Strings ─────────────────────────────────────────────────────
@@ -550,144 +530,63 @@ class Parser {
     return this.input.substring(start, this.pos);
   }
 
-  private parseDoubleQuotedString(): string {
+  /**
+   * The string that opens with `close` at `pos` and runs to the next `close`,
+   * in which a backslash starts an escape. One that closes with a single
+   * character cannot hold a line end, even after a backslash.
+   */
+  private parseEscaped(close: string, unterminated: string): string {
     const begin = this.position();
-    this.expectChar('"');
+    this.advance(close.length);
+    const oneLine = close.length === 1;
     let result = "";
     for (;;) {
-      const ch = this.peekChar();
-      if (ch === undefined || ch === "\r" || ch === "\n") {
-        throw this.errorSpan("Unterminated string", begin);
-      }
-      if (ch === '"') {
-        this.advance(1);
+      if (this.startsWith(close)) {
+        this.advance(close.length);
         return result;
       }
-      if (ch === "\\") {
-        this.advance(1);
-        result += this.parseEscapeChar();
-      } else {
-        this.advance(1);
+      const ch = this.peekChar();
+      if (ch === undefined || (oneLine && isLineEnd(ch))) {
+        throw this.errorSpan(unterminated, begin);
+      }
+      this.advance(1);
+      if (ch !== "\\") {
         result += ch;
-      }
-    }
-  }
-
-  private parseSingleQuotedString(): string {
-    const begin = this.position();
-    this.expectChar("'");
-    let result = "";
-    for (;;) {
-      const ch = this.peekChar();
-      if (ch === undefined || ch === "\r" || ch === "\n") {
-        throw this.errorSpan("Unterminated string", begin);
-      }
-      if (ch === "'") {
-        this.advance(1);
-        return result;
-      }
-      if (ch === "\\") {
-        this.advance(1);
-        result += "\\";
-        const next = this.peekChar();
-        if (next === undefined || next === "\r" || next === "\n") {
-          throw this.errorSpan("Unterminated string", begin);
-        }
-        this.advance(1);
-        result += next;
-      } else {
-        this.advance(1);
-        result += ch;
-      }
-    }
-  }
-
-  private parseTripleSingleQuotedString(): string {
-    const begin = this.position();
-    if (!this.startsWith("'''")) {
-      throw this.errorPoint("Expected triple-single-quoted string");
-    }
-    this.advance(3);
-
-    let result = "";
-    for (;;) {
-      if (this.startsWith("'''")) {
-        this.advance(3);
-        return result;
-      }
-      const ch = this.peekChar();
-      if (ch === undefined) {
+      } else if (oneLine && isLineEnd(this.peekChar())) {
         throw this.errorSpan(
-          "Unterminated triple-single-quoted string",
+          "A backslash cannot come before a line end in a one-line string; write \\n for a newline",
           begin
         );
-      }
-      if (ch === "\\") {
-        this.advance(1);
-        result += "\\";
-        const next = this.peekChar();
-        if (next === undefined) {
-          throw this.errorSpan(
-            "Unterminated triple-single-quoted string",
-            begin
-          );
-        }
-        this.advance(1);
-        result += next;
       } else {
-        this.advance(1);
-        result += ch;
+        result += this.parseEscapeChar();
       }
     }
   }
 
-  private parseBacktickString(): string {
+  /**
+   * The string that opens with `close` at `pos` and runs to the next `close`,
+   * kept as written. A backslash pairs with the character after it, so `\'`
+   * does not close the string. One that closes with a single character cannot
+   * hold a line end.
+   */
+  private parseRaw(close: string, unterminated: string): string {
     const begin = this.position();
-    this.expectChar("`");
+    this.advance(close.length);
+    const oneLine = close.length === 1;
     let result = "";
+    let afterBackslash = false;
     for (;;) {
-      const ch = this.peekChar();
-      if (ch === undefined || ch === "\r" || ch === "\n") {
-        throw this.errorSpan("Unterminated backtick string", begin);
-      }
-      if (ch === "`") {
-        this.advance(1);
-        return result;
-      }
-      if (ch === "\\") {
-        this.advance(1);
-        result += this.parseEscapeChar();
-      } else {
-        this.advance(1);
-        result += ch;
-      }
-    }
-  }
-
-  private parseTripleString(): string {
-    const begin = this.position();
-    if (!this.startsWith('"""')) {
-      throw this.errorPoint("Expected triple-quoted string");
-    }
-    this.advance(3);
-
-    let result = "";
-    for (;;) {
-      if (this.startsWith('"""')) {
-        this.advance(3);
+      if (!afterBackslash && this.startsWith(close)) {
+        this.advance(close.length);
         return result;
       }
       const ch = this.peekChar();
-      if (ch === undefined) {
-        throw this.errorSpan("Unterminated triple-quoted string", begin);
+      if (ch === undefined || (oneLine && isLineEnd(ch))) {
+        throw this.errorSpan(unterminated, begin);
       }
-      if (ch === "\\") {
-        this.advance(1);
-        result += this.parseEscapeChar();
-      } else {
-        this.advance(1);
-        result += ch;
-      }
+      this.advance(1);
+      result += ch;
+      afterBackslash = ch === "\\" && !afterBackslash;
     }
   }
 
@@ -713,17 +612,23 @@ class Parser {
       case "u": {
         const begin = this.position();
         this.advance(1);
-        const start = this.pos;
-        for (let i = 0; i < 4; i++) {
-          const hch = this.peekChar();
-          if (hch === undefined || !isHexDigit(hch)) {
-            throw this.errorSpan("Expected 4 hex digits in \\uXXXX", begin);
-          }
-          this.advance(1);
+        const unit = this.parseHex4(begin);
+        if (unit >= 0xdc00 && unit <= 0xdfff) {
+          throw this.errorSpan("A low surrogate escape must follow a high one", begin);
         }
-        const hex = this.input.substring(start, this.pos);
-        const codePoint = parseInt(hex, 16);
-        return String.fromCharCode(codePoint);
+        if (unit < 0xd800 || unit > 0xdbff) {
+          return String.fromCharCode(unit);
+        }
+        // A high surrogate is only half a character: the low half must be escaped right after it.
+        if (!this.startsWith("\\u")) {
+          throw this.errorSpan("A high surrogate escape must be followed by a low one", begin);
+        }
+        this.advance(2);
+        const low = this.parseHex4(begin);
+        if (low < 0xdc00 || low > 0xdfff) {
+          throw this.errorSpan("A high surrogate escape must be followed by a low one", begin);
+        }
+        return String.fromCharCode(unit, low);
       }
       default:
         this.advance(1);
@@ -731,13 +636,26 @@ class Parser {
     }
   }
 
+  /** The value of the four hex digits at `pos`, which follow a `\u` that starts at `begin`. */
+  private parseHex4(begin: Position): number {
+    const start = this.pos;
+    for (let i = 0; i < 4; i++) {
+      const hch = this.peekChar();
+      if (hch === undefined || !isHexDigit(hch)) {
+        throw this.errorSpan("Expected 4 hex digits in \\uXXXX", begin);
+      }
+      this.advance(1);
+    }
+    return parseInt(this.input.substring(start, this.pos), 16);
+  }
+
   // ── Heredoc ─────────────────────────────────────────────────────
 
-  private parseHeredoc(): string {
+  /** The heredoc's text, and the position just past its closing `>>>`. */
+  private parseHeredoc(): { text: string; end: Position } {
     const begin = this.position();
-    this.advance(3); // past <<<
+    this.advance(3);
 
-    // Skip spaces/tabs on the same line
     while (this.pos < this.input.length) {
       const ch = this.input[this.pos];
       if (ch === " " || ch === "\t") {
@@ -747,73 +665,65 @@ class Parser {
       }
     }
 
-    // Allow \r before \n
     if (this.pos < this.input.length && this.input[this.pos] === "\r") {
       this.advance(1);
     }
 
-    // Expect newline
     if (this.pos >= this.input.length || this.input[this.pos] !== "\n") {
       throw this.errorSpan("Expected newline after <<<", begin);
     }
     this.advance(1);
 
-    // Collect lines until we find >>> on its own line
     const lines: string[] = [];
-    let foundClose = false;
+    let closeEnd = -1;
 
     while (this.pos < this.input.length) {
-      // Read a line (break only on \n)
       const lineStart = this.pos;
       while (this.pos < this.input.length && this.input[this.pos] !== "\n") {
         this.pos++;
       }
-      // Strip trailing \r for CRLF compatibility
+      // A CRLF line ending is a line ending, not text.
       let lineContent = this.input.substring(lineStart, this.pos);
       if (lineContent.endsWith("\r")) {
         lineContent = lineContent.substring(0, lineContent.length - 1);
       }
 
-      // Consume the \n
       if (this.pos < this.input.length && this.input[this.pos] === "\n") {
         this.advance(1);
       }
 
-      // Check if this is the closing >>> line
-      if (lineContent.trim() === ">>>") {
-        foundClose = true;
+      // The closing line holds >>> and nothing else but spaces and tabs.
+      if (isHeredocClose(lineContent)) {
+        closeEnd = lineStart + lineContent.indexOf(">>>") + 3;
         break;
       }
 
       lines.push(lineContent);
     }
 
-    if (!foundClose) {
+    if (closeEnd === -1) {
       throw this.errorSpan("Unterminated heredoc (expected >>>)", begin);
     }
+    const end = this.positionAt(closeEnd);
 
     if (lines.length === 0) {
-      return "";
+      return { text: "", end };
     }
 
-    // Determine strip amount from first line containing a non-space character
-    let strip = 0;
+    // Every line loses the indentation of the least-indented line that has
+    // text, so lines keep their positions relative to each other.
+    let indent = Infinity;
     for (const line of lines) {
-      const trimmed = line.trimStart();
-      if (trimmed.length > 0) {
-        strip = line.length - trimmed.length;
-        break;
-      }
+      const blanks = leadingBlanks(line);
+      if (blanks < line.length) indent = Math.min(indent, blanks);
     }
 
-    // Strip indentation and join; whitespace-only lines become empty
-    const stripped = lines.map((line) => {
-      if (line.trimStart().length === 0) return "";
-      if (strip <= line.length) return line.substring(strip);
-      return line;
-    });
+    // A line of nothing but spaces and tabs becomes empty.
+    const stripped = lines.map((line) =>
+      leadingBlanks(line) === line.length ? "" : line.substring(indent)
+    );
 
-    return stripped.join("\n") + "\n";
+    return { text: stripped.join("\n") + "\n", end };
   }
 
   // ── Arrays ──────────────────────────────────────────────────────
@@ -821,29 +731,29 @@ class Parser {
   private parseArray(): ArrayElement[] {
     const begin = this.position();
     this.expectChar("[");
+    this.enterNesting(begin);
     this.skipWs();
 
-    if (this.eatChar("]")) return [];
-
     const elements: ArrayElement[] = [];
-    elements.push(this.parseArrayElement());
-
-    for (;;) {
-      this.skipWs();
-      if (this.eatChar("]")) return elements;
-      if (this.eatChar(",")) {
+    if (!this.eatChar("]")) {
+      elements.push(this.parseArrayElement());
+      for (;;) {
         this.skipWs();
-        if (this.peekChar() === "]") {
-          this.advance(1);
-          return elements;
+        if (this.eatChar("]")) break;
+        if (this.eatChar(",")) {
+          this.skipWs();
+          if (this.eatChar("]")) break;
+          elements.push(this.parseArrayElement());
+        } else if (this.pos >= this.input.length) {
+          throw this.errorSpan("Unclosed '['", begin);
+        } else {
+          throw this.errorPoint("Expected ',' or ']' in array");
         }
-        elements.push(this.parseArrayElement());
-      } else if (this.pos >= this.input.length) {
-        throw this.errorSpan("Unclosed '['", begin);
-      } else {
-        throw this.errorPoint("Expected ',' or ']' in array");
       }
     }
+
+    this.nesting--;
+    return elements;
   }
 
   private parseArrayElement(): ArrayElement {
@@ -856,23 +766,14 @@ class Parser {
       return { value: null, properties: props, span: { begin, end: this.position() } };
     }
 
-    if (ch === "[") {
-      const elements = this.parseArray();
-      this.skipWs();
-      if (this.peekChar() === "{") {
-        const props = this.parsePropertiesBlock();
-        return { value: { kind: "array", elements }, properties: props, span: { begin, end: this.position() } };
-      }
-      return { value: { kind: "array", elements }, properties: null, span: { begin, end: this.position() } };
-    }
+    const { value, end } = this.parseEqValue();
 
-    const value = this.parseEqValue(false);
     this.skipWs();
     if (this.peekChar() === "{") {
       const props = this.parsePropertiesBlock();
       return { value, properties: props, span: { begin, end: this.position() } };
     }
-    return { value, properties: null, span: { begin, end: this.position() } };
+    return { value, properties: null, span: { begin, end } };
   }
 
   // ── Properties Block ────────────────────────────────────────────
@@ -880,21 +781,25 @@ class Parser {
   private parsePropertiesBlock(): Statement[] {
     const begin = this.position();
     this.expectChar("{");
+    this.enterNesting(begin);
 
     const stmts: Statement[] = [];
     for (;;) {
       this.skipWsAndCommas();
-      if (this.eatChar("}")) return stmts;
+      if (this.eatChar("}")) break;
       if (this.pos >= this.input.length) {
         throw this.errorSpan("Unclosed '{'", begin);
       }
       stmts.push(this.parseStatement());
     }
+
+    this.nesting--;
+    return stmts;
   }
 
   // ── References ──────────────────────────────────────────────────
 
-  private parseReference(): ScalarValue {
+  private parseReference(): Reference {
     this.expectChar("$");
 
     let ups = 0;
@@ -909,58 +814,30 @@ class Parser {
       if (this.peekChar() !== ".") {
         return { kind: "reference", ups, path: [] };
       }
-      this.advance(1); // consume the '.'
+      this.advance(1);
     }
 
     const path: RefPathSegment[] = [];
-    const firstName = this.parseIdentifier();
-    path.push({ kind: "name", name: firstName });
-
-    if (this.peekChar() === "[") {
-      this.advance(1);
-      this.skipWs();
-      const idx = this.parseRefIndex();
-      path.push({ kind: "index", index: idx });
-      this.skipWs();
-      this.expectChar("]");
-    }
-
-    while (this.peekChar() === ".") {
-      this.advance(1);
-      const name = this.parseIdentifier();
-      path.push({ kind: "name", name });
-
-      if (this.peekChar() === "[") {
-        this.advance(1);
-        this.skipWs();
-        const idx = this.parseRefIndex();
-        path.push({ kind: "index", index: idx });
-        this.skipWs();
-        this.expectChar("]");
+    do {
+      path.push({ kind: "name", name: this.parseIdentifier() });
+      if (this.eatChar("[")) {
+        path.push(this.parseRefIndex());
+        if (!this.eatChar("]")) throw this.errorPoint(INDEX_FORM);
       }
-    }
+    } while (this.eatChar("."));
 
     return { kind: "reference", ups, path };
   }
 
-  private parseRefIndex(): number {
-    const begin = this.position();
+  private parseRefIndex(): RefPathSegment {
     const start = this.pos;
-    while (
-      this.pos < this.input.length &&
-      this.input[this.pos] >= "0" &&
-      this.input[this.pos] <= "9"
-    ) {
-      this.pos++;
-    }
+    this.pos = this.digitsEnd(start);
     if (this.pos === start) {
-      throw this.errorPoint("Expected array index");
+      throw this.errorPoint(INDEX_FORM);
     }
-    const idx = parseInt(this.input.substring(start, this.pos), 10);
-    if (isNaN(idx)) {
-      throw this.errorSpan("Invalid array index", begin);
-    }
-    return idx;
+    // Any number of digits is legal; one too large for a double is past the end of every array.
+    const written = this.input.substring(start, this.pos);
+    return { kind: "index", index: Number(written), written };
   }
 }
 
@@ -972,9 +849,100 @@ function isBareChar(ch: string): boolean {
     (code >= 0x41 && code <= 0x5a) || // A-Z
     (code >= 0x61 && code <= 0x7a) || // a-z
     code === 0x5f || // _
-    (code >= 0x00c0 && code <= 0x024f) || // Latin Extended
+    (code >= 0x00c0 && code <= 0x024f && code !== 0x00d7 && code !== 0x00f7) || // Latin letters; × and ÷ sit among them
     (code >= 0x1e00 && code <= 0x1eff) // Latin Extended Additional
   );
+}
+
+const INDEX_FORM = "An index is written [0], with only digits between the brackets";
+const DATE_FORM = "A date is written @YYYY-MM-DD";
+const TIME_FORM =
+  "A time is written T and HH:MM, then optionally :SS, a fraction of a second, and Z or an offset such as +05:00";
+
+function isLineEnd(ch: string | undefined): boolean {
+  return ch === "\r" || ch === "\n";
+}
+
+/** How many spaces and tabs `line` starts with. */
+function leadingBlanks(line: string): number {
+  let n = 0;
+  while (n < line.length && (line[n] === " " || line[n] === "\t")) n++;
+  return n;
+}
+
+/** True when `line` is `>>>` with nothing around it but spaces and tabs. */
+function isHeredocClose(line: string): boolean {
+  const start = leadingBlanks(line);
+  if (!line.startsWith(">>>", start)) return false;
+  for (let i = start + 3; i < line.length; i++) {
+    if (line[i] !== " " && line[i] !== "\t") return false;
+  }
+  return true;
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) {
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    return leap ? 29 : 28;
+  }
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+}
+
+/** How a reference is written in source, with names that are not bare identifiers in backticks. */
+export function formatReference(ref: Reference): string {
+  let s = "$" + "^".repeat(ref.ups);
+  ref.path.forEach((seg, i) => {
+    if (seg.kind === "index") {
+      s += `[${seg.written}]`;
+    } else {
+      if (i > 0 || ref.ups > 0) s += ".";
+      s += isBareName(seg.name) ? seg.name : backtickName(seg.name);
+    }
+  });
+  return s;
+}
+
+const BACKTICK_ESCAPES = new Map([
+  ["\\", "\\\\"],
+  ["`", "\\`"],
+  ["\n", "\\n"],
+  ["\r", "\\r"],
+  ["\t", "\\t"],
+  ["\b", "\\b"],
+  ["\f", "\\f"],
+]);
+
+/** `name` as a backtick string that reads back as it, every control character escaped. */
+function backtickName(name: string): string {
+  const escaped = name.replace(
+    /[\\`\u0000-\u001f]/g,
+    (ch) => BACKTICK_ESCAPES.get(ch) ?? "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")
+  );
+  return "`" + escaped + "`";
+}
+
+function isBareName(name: string): boolean {
+  if (name.length === 0) return false;
+  for (let i = 0; i < name.length; i++) {
+    if (!isBareChar(name[i])) return false;
+  }
+  return true;
+}
+
+function isDigit(ch: string): boolean {
+  return ch >= "0" && ch <= "9";
+}
+
+/** Milliseconds since the epoch of a date and time in UTC, for any four-digit year. */
+function utcTime(
+  year: number, month: number, day: number,
+  hour: number, minute: number, second: number, millisecond: number
+): number {
+  // Not Date.UTC, which reads years 0 to 99 as 1900 to 1999.
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, millisecond);
+  return date.getTime();
 }
 
 function isHexDigit(ch: string): boolean {
@@ -986,8 +954,11 @@ function isHexDigit(ch: string): boolean {
   );
 }
 
-/** Parse a MOTLY input string into a list of statements. */
-export function parse(input: string): Statement[] {
-  const parser = new Parser(input);
+/**
+ * Parse a MOTLY input string into a list of statements. A syntax error is
+ * thrown as a `MOTLYError` carrying `parseId`.
+ */
+export function parse(input: string, parseId: number): Statement[] {
+  const parser = new Parser(input, parseId);
   return parser.parseStatements();
 }

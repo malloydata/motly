@@ -1,14 +1,16 @@
 # Mot API — Rust Design Notes
 
+A design for the Rust counterpart of the TypeScript `Mot` ([motly-typescript.md](motly-typescript.md)). It is not built.
+
 ## Draft API
 
 ```rust
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use chrono::{DateTime, FixedOffset};
 
 /// The resolved, consumer-facing read interface to parsed MOTLY data.
-/// Wraps the raw MOTLYNode tree into a navigable object where references
-/// have been followed, env vars substituted, and deletions consumed.
+/// Wraps the raw MOTLYNode tree into a navigable object where env vars
+/// have been substituted and deletions consumed.
 pub struct Mot {
     inner: Option<MotData>,
 }
@@ -85,7 +87,7 @@ pub fn build_mot(
 
 ```rust
 let errors = session.parse(source);
-let mot = session.get_mot(Some(&env));
+let mot = session.finish().get_mot(Some(&env));
 
 // Single-step chaining with ?
 let port = mot.get("server")?.get("port")?.numeric();   // Option<f64>
@@ -112,7 +114,7 @@ for (key, child) in mot.entries() {
 ### get() returns Option, not a Null Object
 
 The TypeScript API uses an Undefined Mot singleton so `.get()` never returns
-undefined — it always returns a Mot, enabling `config.get("a", "b", "c").number()`
+undefined — it always returns a Mot, enabling `config.get("a", "b", "c").numeric()`
 with no null checks. This doesn't translate well to Rust:
 
 - A `&'static Mot` singleton has lifetime mismatch with `&self` borrows
@@ -124,12 +126,12 @@ already knows the pattern.
 
 ### &[&str] paths vs single-key get()
 
-`get(&["server", "port"])` has more ceremony than TS's variadic args. Rust
+`get_path(&["server", "port"])` has more ceremony than TS's variadic args. Rust
 doesn't have variadic functions. Providing both `get(key)` and `get_path(path)`
 covers both the common case and the deep-navigation case. A macro could help
 but macros in public APIs have discoverability problems.
 
-Note: the TypeScript API now supports `MotPath = (string | number)[]` where
+Note: the TypeScript API takes `MotPath = (string | number)[]` where
 numeric segments index into array values. In Rust, mixed-type variadic args
 aren't possible, so array indexing uses `values()?[i]` instead.
 
@@ -151,21 +153,12 @@ pull in chrono as a dependency. Alternative: store dates as a custom type that
 wraps the parsed components, avoiding the chrono dependency for consumers who
 don't need it.
 
-### Circular refs and ownership
+### Ownership
 
-In TypeScript, circular refs work because Mots are heap objects with shared
-references. In Rust, `BTreeMap<String, Mot>` owns its children — circular
-ownership is impossible without indirection.
-
-Options:
-- `Rc<Mot>` — shared ownership, but changes the entire API surface
-- Arena allocation — Mots live in a `Vec<MotData>`, properties store indices.
-  Clean and cache-friendly, but Mot becomes a handle not a value
-- Detect cycles during `build_mot`, produce `inner: None` for the back-edge —
-  this is what the TS code effectively does for pure cycles
-
-Recommendation: arena allocation if circular refs matter, or just produce
-undefined-mots for back-edges (matching TS behavior) if they don't.
+The interpreted tree is a tree: every reference was copied when its statement
+ran, so no node is shared and no path leads back to an ancestor. `build_mot`
+can therefore build owned values, each `Mot` owning its children through
+`BTreeMap<String, Mot>` and `Vec<Mot>`, with no `Rc` or arena.
 
 ### exists() is redundant with Option
 

@@ -1,5 +1,7 @@
 # Mot API — Python Design Notes
 
+A design for a Python counterpart of the TypeScript `Mot` ([motly-typescript.md](motly-typescript.md)). It is not built.
+
 ## Draft API
 
 ```python
@@ -10,8 +12,8 @@ from typing import Optional, Iterator
 class Mot:
     """Resolved, consumer-facing read interface to parsed MOTLY data.
 
-    Wraps the raw parse tree into a navigable object where references
-    have been followed, env vars substituted, and deletions consumed.
+    Wraps the interpreted MOTLYNode tree into a navigable object where env vars
+    have been substituted and deletions consumed.
     """
 
     @property
@@ -114,7 +116,7 @@ class Mot:
 
 ```python
 session.parse(source)
-mot = session.get_mot(env={"API_KEY": "secret"})
+mot = session.finish().get_mot(env={"API_KEY": "secret"})
 
 # Variadic get + accessor
 port = mot.get("server", "port").numeric         # float | None (property style)
@@ -148,9 +150,6 @@ Unlike Rust, Python has no ownership or lifetime constraints. The Undefined Mot
 singleton translates directly — `get()` always returns a `Mot`, chaining works
 without any `?.` or `Optional` unwrapping. Python's duck typing means the
 Undefined Mot just needs to quack right.
-
-This is arguably the best language fit of the three (TS, Rust, Python) for this
-API pattern.
 
 ### Dunders make it more Pythonic
 
@@ -200,8 +199,8 @@ otherwise. This matches how JSON libraries behave in Python and avoids the
 
 ### property vs method for accessors
 
-The TypeScript API now uses **methods** for all value accessors (`text()`,
-`number()`, etc.) rather than getter properties. This was done so that:
+The TypeScript API uses **methods** for all value accessors (`text()`,
+`numeric()`, etc.) rather than getter properties, so that:
 1. Implementations can add side effects (read tracking) transparently
 2. Accessors can accept optional path arguments: `mot.text("server", "host")`
 3. Tag (Malloy's read-tracked wrapper) can extend Mot
@@ -224,7 +223,7 @@ Python's `dict.keys()` and `dict.items()` are method calls. Consider using
 ### Type annotations and mypy
 
 The API is fully annotatable, which is good. Using `from __future__ import
-annotations` enables forward references for `Mot` in return types. A `py.typed`
+annotations` lets `Mot` name itself in its own return types. A `py.typed`
 marker file should be included for PEP 561 compliance so mypy/pyright users
 get type checking out of the box.
 

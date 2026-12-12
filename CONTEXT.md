@@ -1,49 +1,48 @@
 # CONTEXT.md — LLM Onboarding for MOTLY
 
-This document contains everything you need to work effectively on this repository.
-
 ## What This Repo Is
 
-This is the Rust implementation of the MOTLY parser. MOTLY is a lightweight configuration language from [Malloy](https://github.com/malloydata/malloy). The goal is to eventually hot-swap between TS and Rust implementations in Malloy.
+This repo holds both implementations of MOTLY, a configuration language from [Malloy](https://github.com/malloydata/malloy): Rust in `src/` and pure TypeScript in `bindings/typescript/`.
 
 The repo produces three things:
-1. **A Rust library and CLI** — parses MOTLY, validates against schemas, outputs JSON
+1. **A Rust library and CLI** — parses and interprets MOTLY, outputs JSON
 2. **`motly-ts-interface` package** (`bindings/typescript/interface/`) — shared TypeScript types (private, not published)
 3. **`@malloydata/motly-ts-parser` npm package** (`bindings/typescript/parser/`) — pure TypeScript reimplementation of the parser, zero native deps
 
-Both the Rust library and the TS parser expose an identical `MOTLYSession` API. Consumers pick one at build time. A WASM backend will return in a future release (see `VISION.md`).
+The TS parser exposes the `MOTLYSession` / `MOTLYResult` / `MOTLYSchema` classes described in `docs/motly-typescript.md`. The Rust library exposes `parse_motly()` (one parse into a tree), `interpret()` (any number of parsed statement lists against one tree), and the tree and error types. That API is a prototype; `VISION.md` lists what it still needs. Both pass the shared fixtures, except schema.json, which Rust skips until its validator exists. The TypeScript session API is staged so that a WASM build of the Rust engine could sit behind it (see `VISION.md`).
 
 ## Repository Structure
 
 ```
 src/
-  ast.rs           — AST types: ScalarValue, Statement, TagValue, ArrayElement, RefPathSegment, Span
-  parser.rs        — Recursive descent parser, produces Vec<Statement> with source spans
-  interpreter.rs   — Four-phase interpreter: flatten → chunk → topoSort → executeChunked; defines SessionOptions + ExecContext
-  tree.rs          — Output types: MOTLYNode (enum: Data|Ref), MOTLYDataNode, Scalar, EqValue, MOTLYLocation
-  validate.rs      — Reference validation + schema validation
-  error.rs         — MOTLYError with Position spans (line, column, offset)
+  ast.rs           — AST types: ScalarValue, Statement, TagValue, ArrayElement, Reference, RefPathSegment, Span
+  parser.rs        — Recursive descent parser, produces Vec<Statement> with source spans; refuses nesting deeper than MAX_DEPTH
+  interpreter.rs   — interpret(): runs statements in order against one tree; defines SessionOptions (incl. the copy limit) + ExecContext
+  tree.rs          — Interpreted-tree types: MOTLYNode, Scalar, EqValue, MOTLYLocation, MAX_DEPTH
+  validate.rs      — Schema validation
+  error.rs         — MOTLYError (code: ErrorCode, message, parse_id, begin/end Positions: line, column, offset)
   json.rs          — JSON serialization (compact, pretty, wire format with $date)
   from_json.rs     — JSON deserialization, wire format parsing
-  lib.rs           — Public API: parse_motly(), ExecContext, WASM FFI session functions (incl. wasm_session_new_with_options)
-  main.rs          — CLI: reads stdin, outputs JSON to stdout, errors to stderr
+  lib.rs           — Public API: parse_motly() and the MOTLYResult it returns (value + errors), interpret(), ExecContext, SessionOptions, DEFAULT_COPY_LIMIT, validate_schema()
+  main.rs          — CLI: reads stdin, outputs JSON to stdout; if there are any errors, prints only them, each with a window of its source line, to stderr and exits 1
   tests.rs         — Shared fixture runners + implementation-specific tests
 
 bindings/typescript/
+  CONTEXT.md           — How the TypeScript packages share the interface types
   interface/           — "motly-ts-interface" package (shared types, private)
     src/
-      types.ts         — TypeScript types (MOTLYNode, MOTLYDataNode, MOTLYRef, MOTLYLocation, MOTLYParseResult, etc.)
+      types.ts         — TypeScript types (MOTLYNode, MOTLYLocation, MOTLYError, MOTLYSessionOptions, etc.) and emptyProperties, getProperty, isEnvRef, isMotlyError
 
   parser/              — "@malloydata/motly-ts-parser" npm package (pure TypeScript)
     src/
-      index.ts         — re-exports MOTLYSession + types
-      session.ts       — MOTLYSession wrapping TS parser + interpreter + validator
-      ast.ts           — TypeScript port of src/ast.rs
-      parser.ts        — TypeScript port of src/parser.rs (~990 lines)
-      interpreter.ts   — Four-phase interpreter (same architecture as Rust): flatten → chunk → topoSort → executeChunked (~1300 lines)
-      validate.ts      — TypeScript port of src/validate.rs (~810 lines)
-      mot.ts           — Mot abstract class + MotValue, MotRef, buildMot
-      clone.ts         — Deep clone helpers for MOTLYNode trees
+      index.ts         — the package's exports: MOTLYSession, MOTLYResult, MOTLYSchema, Mot, MotValue, isEnvRef, isMotlyError, getProperty + types
+      session.ts       — MOTLYSession, MOTLYResult, MOTLYSchema: wrap the parser, interpreter, validator and Mot builder
+      ast.ts           — TypeScript port of src/ast.rs, plus MAX_DEPTH
+      parser.ts        — TypeScript port of src/parser.rs
+      interpreter.ts   — Interpreter class: runs statements in order against one tree (same design as Rust)
+      validate.ts      — schema validator
+      mot.ts           — Mot abstract class + MotValue, buildMot
+      clone.ts         — cloneNode (exact copy, for getValue) and copyLiveNode/copyLiveValue (the copies references make)
     grammar/           — source.motly TextMate grammar (shipped asset; see grammar/README.md)
     test/test.ts       — fixture-driven tests + hand-written tests
     test/mot.test.ts   — Tests for Mot API
@@ -51,36 +50,50 @@ bindings/typescript/
 
 docs/
   language.md                — Complete MOTLY language reference (prose; EBNF lives in motly-grammar.md)
-  motly-grammar.md           — Formal EBNF grammar
-  interpreter.md             — Four-phase interpreter architecture (both Rust and TS)
-  schema_spec.md             — ALL-CAPS schema language specification (iteration 2)
-  motly_schema.motly         — Self-validating meta-schema in the new format
-  motly-typescript.md        — TypeScript binding guide
-  mot-api-python.md          — Python Mot API guide
-  mot-api-rust.md            — Rust Mot API guide
+  motly-grammar.md           — Formal EBNF grammar: the definition of which texts are MOTLY
+  interpreter.md             — Interpreter architecture (both Rust and TS)
+  schema_spec.md             — ALL-CAPS schema language specification
+  motly_schema.motly         — Self-validating meta-schema
+  motly-typescript.md        — TypeScript API
+  mot-api-python.md          — Python Mot API design notes (not built)
+  mot-api-rust.md            — Rust Mot API design notes (not built)
 
 test-data/
-  fixtures/        — Shared JSON test fixtures (both implementations run these)
+  fixtures/        — Shared JSON test fixtures
     parse.json         — parse input → expected value
     parse-errors.json  — parse input → expected errors
     schema.json        — schema + input → expected validation errors
-    refs.json          — input → expected reference validation errors
-    session.json       — multi-step session operations (including forward reference, circular clone, write-through-link)
+    refs.json          — references, copies, deletion, copy limit, depth: input → expected value + errors with positions
+    session.json       — multi-step session operations (several parses, schema, errors across parses)
   k8s-deployment-schema.motly  — Example: Kubernetes deployment schema
   k8s-deployment-sample.motly  — Example: Kubernetes deployment config
+  motly-schema.motly           — A meta-schema in an older schema syntax (`Types:`, `Optional`), read only by an ignored Rust test
+
+scripts/
+  release.sh       — Release script (see Release Process)
+
+fuzz/              — Differential checks (see fuzz/README.md): random documents through TS, Rust and a reference interpreter; random texts through both parsers and the EBNF
 ```
 
 ## The MOTLY Language
 
-Full reference: `docs/language.md`. The formal EBNF grammar is in `docs/motly-grammar.md`.
+Three things define MOTLY, each for its own part:
 
-Every node has two independent slots: a **value** (scalar, array, env reference, or `@none`) and **properties** (a map of child nodes or link references). The three core operators each control a different combination:
+- **The EBNF** in `docs/motly-grammar.md` defines the syntax. A parser that accepts anything else is wrong.
+- **The language reference**, `docs/language.md`, says what a document means.
+- **The shared fixtures** in `test-data/fixtures/` are what both implementations must pass.
+
+A change to the syntax changes the grammar, both parsers and the TextMate grammar together, and `node fuzz/grammar-check.js` must still find no disagreement.
+
+Every node has two independent slots: a **value** (scalar, array or env reference), which may be absent, and **properties** (a map of child nodes). The three core operators each control a different combination:
 
 - **`=`** — sets the value, never touches properties
 - **`:`** — replaces properties, never touches the value
 - **`:=`** — sets value AND replaces properties simultaneously
 
-Merge (preserving existing properties) uses space-before-brace: `name { }`. See `docs/language.md` for the full assignment matrix, string types (bare, quoted, triple-quoted, heredoc `<<<...>>>`), `@none`, references, cloning with `:=`, env refs, and all other details.
+Merge (preserving existing properties) uses space-before-brace: `name { }`. See `docs/language.md` for the full assignment matrix, string types (bare, quoted, triple-quoted, heredoc `<<<...>>>`), `@none`, references, env refs, and all other details.
+
+A document is a program: statements run one at a time, top to bottom, each seeing the tree as the statements above it left it. A reference (`$path`, `$^.path`) names a node that exists at the moment its statement runs, and every use of one copies: `x = $y` copies `y`'s value, `x := $y` makes `x` a copy of `y`, and `$y` on its own as a statement (an include) merges each of `y`'s properties into the block's node. The interpreted tree contains no references.
 
 ## Parser Pipeline
 
@@ -89,72 +102,43 @@ Both implementations (Rust and pure TS) follow the same pipeline:
 ```
 source text → Parser → Vec<Statement> → Interpreter → MOTLYNode tree
                                                             ↓
-                                              Validator (schema + references)
+                                              Schema validator (optional, separate)
 ```
 
-1. **Parser** (`parser.rs` / `parser.ts`): recursive descent, produces a list of `Statement` AST nodes
-2. **Interpreter** (`interpreter.rs` / `interpreter.ts`): executes statements against a `MOTLYNode`, handling merge/replace/delete semantics. Takes an `ExecContext` (parse ID + `SessionOptions`) rather than threading individual parameters.
-3. **Validator** (`validate.rs` / `validate.ts`): optional schema validation and reference resolution
+1. **Parser** (`parser.rs` / `parser.ts`): recursive descent, produces a list of `Statement` AST nodes. Refuses `{ ... }` / `[ ... ]` nesting deeper than 100 (`nesting-too-deep`).
+2. **Interpreter** (`interpreter.rs` / `interpreter.ts`): runs the statements of every parse of a session, in order, against one tree, handling merge/replace/delete semantics and copying through references.
+3. **Schema validator** (`validate.rs` / `validate.ts`): checks an interpreted tree against a schema.
 
-### Four-phase interpreter
+### Interpreter
 
-Both implementations use a flatten-chunk-sort-execute engine to handle forward references (`$path` used before its target is defined). Full architecture: `docs/interpreter.md`.
+One loop over statements. Each statement first works out its right-hand side against the tree as it stands (resolving references, measuring copies against the session's copy limit, checking depth), and only then writes; a statement refused with an error leaves the tree exactly as it was. Full architecture: `docs/interpreter.md`.
 
-```
-Statements → flatten() → Transformer[] → chunk() → {splits, deps} → topoSort() → order → executeChunked()
-```
-
-1. **Flatten**: Walk AST depth-first, emit `(path, operation)` pairs called transformers. Pure — no tree mutation.
-2. **Chunk**: Scan for forward references. Each forward ref becomes a singleton chunk; cuts also placed at the last write to the target. Builds a dependency graph (reference edges + write-after-reference edges).
-3. **Sort**: Kahn's algorithm (FIFO for stable source ordering). Detects cycles.
-4. **Execute**: Apply chunks in sorted order. Post-execution pass detects circular clone dependencies (mutually unresolvable clones) and reports them as `circular-reference` errors.
-
-Most files have no forward references — the scan produces a single chunk that executes linearly with zero graph overhead.
+The interpretation errors, and which one is reported when a statement has several problems, are listed under Errors in `docs/interpreter.md`. Each carries the `parseId` of the parse its text is in and the `begin`/`end` of the statement, array element or include that caused it. Syntax errors use `tag-parse-syntax-error` and also carry `parseId`.
 
 ### Key types
 
-**AST** (intermediate, not exposed):
-- `Statement` — enum: `SetEq`, `AssignBoth`, `ReplaceProperties`, `UpdateProperties`, `Define`, `ClearAll`. Each variant carries a `Span` (begin/end source positions)
-- `ScalarValue` — enum: `String`, `Number`, `Boolean`, `Date`, `Reference`, `None`, `Env`
-- `TagValue` — scalar or array
+**AST** (intermediate; a public module in Rust, not exported from the TypeScript package):
+- `Statement` — enum: `SetEq`, `AssignBoth`, `ReplaceProperties`, `UpdateProperties`, `Define` (`name`, and `-name` with `deleted` set), `ClearAll` (`-...`), `Include` (`$ref` as a statement). Each variant carries a `Span` (begin/end source positions)
+- `ScalarValue` — enum: `String`, `Number`, `Boolean`, `Date`, `None`, `Env`
+- `TagValue` — a scalar, a reference or an array (in TypeScript a reference is one of the scalar kinds)
 - `ArrayElement` — value + optional properties + `Span`
 
-**Output tree** (public API):
-- `MOTLYNode` — the union type: either a `MOTLYDataNode` (concrete node) or a `Ref` (link reference). In Rust this is `enum MOTLYNode { Data(MOTLYDataNode), Ref { link_to, link_ups } }`. In TS it's `type MOTLYNode = MOTLYDataNode | MOTLYRef`.
-- `MOTLYDataNode` — a concrete node with optional `eq` (scalar/array/env-ref), optional `properties` (map of `MOTLYNode`), optional `deleted` flag, optional `location` (source location from first appearance)
-- Link references (`$ref`) are a `MOTLYNode` variant — they replace the entire node (no own eq or properties). `link_to` holds parsed path segments (names and indices), `link_ups` holds the number of `^` levels for relative refs (0 for absolute)
+**Interpreted tree** (public API):
+- `MOTLYNode` — a node with optional `eq` (scalar/array/env-ref), optional `properties` (map of child nodes), a `deleted` flag (optional in TS), optional `location` (source location from first appearance)
+- `-name` leaves a deleted marker (`deleted: true`) in the tree until a later statement writes there; references, copies and the Mot API treat it as absent
 - Environment refs (`@env.NAME`) live in `eq` as `EqValue::EnvRef` (Rust) or `{ env }` (TS) — they are values, so a node can have an env ref AND properties
 
 The interpreter mutates the `MOTLYNode` tree in place (does not return a new value).
 
-### Property bags (TypeScript)
+### Source locations
 
-Build every property bag with `emptyProperties()` and read one by name with
-`getProperty()`, both in `interface/src/types.ts`. Bags keyed by user names that never
-leave the package (the validator's `TYPES` table and its `EXCLUSIVE` groups) are `Map`s.
+Every `MOTLYNode` carries an optional `location: MOTLYLocation`: the `parseId` of the `parse()` call whose text made it (0-based, counted per session) and the `begin`/`end` positions of the statement or array element that did. The `parseId` is what lets a caller such as Malloy map a position back to its own source file. Which statement a node's location names, through copies, replacement and deletion, is under Locations and Copies in `docs/interpreter.md`. Schema validation errors carry the offending node's `location` when it has one.
 
-`getValue()` returns these bags to the caller, so `tree.properties` has no prototype:
-`Object.keys`, `in`, spread, and `JSON.stringify` behave normally, but
-`tree.properties.hasOwnProperty(k)` throws. Rust is unaffected — `BTreeMap` has no
-inherited names.
-
-### Source location tracking
-
-Every `MOTLYNode` carries an optional `location: MOTLYLocation` recording where it was first defined. A location contains:
-- `parseId` — which `parse()` call produced this node (0-based, auto-incrementing per session)
-- `begin` / `end` — `{ line, column, offset }` positions within that parse call's source text
-
-**Semantics:**
-- **First-appearance rule**: location is set when a node is first created and is NOT updated by subsequent modifications (value changes, property merges, etc.)
-- **Exception — `:=` (assignBoth)**: since `:=` fully replaces a node, it always sets a new location
-- **Exception — deletion (`-name`)**: always creates a fresh deleted node with a new location
-- The `parseId` lets callers (e.g., Malloy) map MOTLY-relative positions back to their own source files
-
-Schema validation errors and reference validation errors include the offending node's `location` when available.
+All positions, in locations and errors alike, are 0-based. TypeScript counts `column` and `offset` in UTF-16 code units (`offset` indexes the source string). Rust counts `column` in characters and `offset` in bytes.
 
 ### Property key ordering
 
-Rust uses `BTreeMap` for properties (sorted keys). The pure TS implementation does **not** sort — properties are in insertion order. Test comparison is order-independent: the `deepEqual` helpers sort keys before comparing, and error list comparisons sort by (code, path).
+Rust uses `BTreeMap` for properties (sorted keys). The pure TS implementation does **not** sort — properties are in insertion order.
 
 ## Schema Validation
 
@@ -175,47 +159,15 @@ VALUE refinements: `ENUM` (all types), `MATCHES` (string), `MIN`/`MAX` (number, 
 
 Property metadata: `EXCLUSIVE` (mutual exclusion groups), `REQUIRES` (sibling dependencies), `DEFAULT`, `DEPRECATED`, `DESCRIPTION`.
 
-**IMPORTANT GOTCHA**: Array types MUST be quoted: `items = "string[]"`, `ports = "number[]"`. The brackets `[]` are not valid bare-string characters, so unquoted `string[]` causes a parse error.
+Array types must be quoted: `items = "string[]"`, `ports = "number[]"`. The brackets `[]` are not valid bare-string characters, so unquoted `string[]` causes a parse error.
 
-**Implementation status**: TypeScript validator is complete. Rust schema validator is stubbed out (nop) — reference validation still works. See `docs/schema_spec.md` for the full spec.
+**Implementation status**: TypeScript validator is complete. Rust schema validator is a stub that reports no errors. See `docs/schema_spec.md` for the full spec.
 
-Error codes: `missing-required`, `wrong-type`, `unknown-property`, `invalid-schema`, `invalid-enum-value`, `pattern-mismatch`, `out-of-range`, `length-violation`, `exclusive-violation`, `requires-violation`, `ref-not-allowed`
+Error codes: `missing-required`, `wrong-type`, `unknown-property`, `invalid-schema`, `invalid-enum-value`, `pattern-mismatch`, `out-of-range`, `length-violation`, `exclusive-violation`, `requires-violation`, `tree-too-deep` (the tree is nested deeper than validation follows; only a tree built by hand can be)
 
-## MOTLYSession API
+## TypeScript API
 
-The API uses a Session/Result split. `MOTLYSession` is write-only (accumulates input). Calling `finish()` interprets everything and returns an immutable `MOTLYResult`. The session is spent after `finish()`. Schema is a separate standalone object.
-
-```typescript
-class MOTLYSession {
-  constructor(options?: MOTLYSessionOptions);      // optional session options
-  parse(source: string): MOTLYParseResult;        // accumulate statements, returns { parseId, errors }
-  finish(): MOTLYResult;                           // interpret all accumulated input, return immutable result
-  dispose(): void;                                 // free resources / mark dead
-}
-
-class MOTLYResult {
-  readonly errors: MOTLYError[];                   // interpretation + reference validation errors
-  getValue(): MOTLYDataNode;                       // deep clone of interpreted tree (includes locations)
-  getMot<M extends Mot = Mot>(options?: GetMotOptions<M>): M;  // resolved read-only view; factory for custom Mot impls
-}
-
-class MOTLYSchema {
-  static parse(source: string): { schema: MOTLYSchema; errors: MOTLYError[] };
-  validate(tree: MOTLYDataNode): MOTLYSchemaError[];
-}
-
-interface MOTLYSessionOptions {
-  disableReferences?: boolean;  // when true, `= $ref` and array `$ref` produce errors (default: false)
-}
-```
-
-**`MOTLYSchema`**: Independent of sessions. Parse a schema once, validate any number of trees against it. Schemas always have `disableReferences: true` — they use `TYPES` for reuse, not `$`-references.
-
-**`disableReferences` option**: When `true`, using `$`-references (e.g. `name = $other`) produces a `ref-not-allowed` error. Clone syntax (`:= $ref`) is always allowed since it deep-copies without creating circular structures. Useful for consumers like Malloy that cannot handle `MOTLYRef` link nodes.
-
-`parse()` returns `MOTLYParseResult` (`{ parseId: number, errors: MOTLYError[] }`). Callers must destructure: `const { parseId, errors } = session.parse(source)`.
-
-After `dispose()`, all methods throw. `dispose()` itself is idempotent. After `finish()`, `parse()` throws (session is spent).
+The API is described in `docs/motly-typescript.md`. `MOTLYSession` only accepts input, and `MOTLYResult` only reads: anything that reads the tree goes on `MOTLYResult`. The comment on `MOTLYSession` in `session.ts` says why. `MOTLYSchema` is independent of sessions; a schema is parsed with references turned off, because schemas reuse definitions through `TYPES`.
 
 ## Build & Test
 
@@ -230,8 +182,9 @@ echo 'name = hello' | cargo run   # CLI usage
 ```sh
 cd bindings/typescript/interface
 npm install
-npm run build         # tsc — must be built before the parser package
+npm run build         # tsc
 ```
+The parser does not need this build: it compiles `interface/src` into its own output (see `bindings/typescript/CONTEXT.md`). The release script builds the interface on its own, as a check that it compiles alone.
 
 ### Parser package (`bindings/typescript/parser/`)
 ```sh
@@ -243,11 +196,11 @@ npm run pack          # produces @malloydata/motly-ts-parser tarball
 ```
 Zero native dependencies. Uses Node.js built-in test runner (`node:test`).
 
-Tests live in `test/*.ts` and are compiled by a separate `test/tsconfig.json` (CommonJS, `rootDir: "."`, `outDir: "../build-test"`). The test script builds both the library and tests, then runs `node --test build-test/*.js`. Test files import from the *built* library at `../build/parser/src/index` (relative to the test source). `MOTLYRef` has structured `linkTo` (array of path segments) and `linkUps` (number of `^` levels) — e.g. `$^.parent.name` becomes `{ linkTo: ["parent", "name"], linkUps: 1 }`. `$^` alone (no dot, no path) means "my parent" with `linkTo: [], linkUps: 1`.
+Tests live in `test/*.ts` and are compiled by a separate `test/tsconfig.json` (CommonJS, `rootDir: "."`, `outDir: "../build-test"`). The test script builds both the library and tests, then runs `node --test build-test/*.js`. Test files import from the *built* library at `../build/parser/src/index` (relative to the test source).
 
 ## Shared Test Fixtures
 
-The shared fixtures in `test-data/fixtures/` are the single source of truth for MOTLY language behavior. Both implementations run them:
+A change to the language changes the fixtures first, then each implementation. Both implementations run the shared fixtures in `test-data/fixtures/`, except that Rust skips schema.json until its validator exists:
 - **Rust** — `src/tests.rs` embeds fixtures with `include_str!`, parses with `serde_json`, converts expected values with `from_json::from_wire()`
 - **Pure TS** — `test/test.ts` loads fixtures from disk, hydrates `{$date}` to `Date` objects
 
@@ -257,16 +210,20 @@ Format summary:
 - **parse.json**: `{name, input: string|string[], expected?, expectErrors?}`
 - **parse-errors.json**: `{name, input, expectErrors: true}`
 - **schema.json**: `{name, schema, input, expectedErrors: [{code, path?}]}`
-- **refs.json**: `{name, input, expectedErrors: [{code, path?}]}`
-- **session.json**: `{name, steps: [{action, input?, expected?, expectedErrors?}]}`
+- **refs.json**: `{name, input: string|string[], options?: {disableReferences?, copyLimit?}, expected?, expectedErrors: [{code, parseId, line, column, endLine?, endColumn?}]}`
+- **session.json**: `{name, steps: [{action, input?, expected?, expectedErrors?: [{code}], expectErrors?}]}` — actions are `parse`, `parseSchema`, `finish`, `getValue`, `validateSchema`
 
 When `input` is a `string[]`, each element is a separate `parse()` call (tests accumulation).
+
+A refs fixture runs one session with `options`, parses each input, and calls `finish()`. The errors from every `parse()` followed by those from `finish()` must equal `expectedErrors` exactly and in order, each compared by `code`, `parseId`, and the 0-based `line` and `column` of its `begin`, and by the `line` and `column` of its `end` where the fixture gives `endLine`/`endColumn`. When `expected` is present, the interpreted tree must equal it.
+
+A parse fixture without `expectErrors` must produce no errors, syntax or interpretation; both runners check both.
 
 ### Test comparison strategy
 
 - **Value comparison**: Custom `deepEqual` that handles `Date` objects and compares object keys order-independently (sorts keys before comparing). The `location` field is excluded from fixture comparisons (TS `deepEqual` filters it out; Rust `strip_locations()` removes it before comparing).
-- **Error list comparison**: Schema and refs fixture runners sort both actual and expected errors by `(code, path)` before comparing, so error emission order doesn't matter. This is consistent across both implementations.
-- **Location tests**: Dedicated `describe("Location tracking")` suite (TS) and `test_loc_*` tests (Rust) verify location semantics separately from fixtures: first-appearance rule, `:=` override, deletion, intermediate path nodes, multi-parse IDs, clone independence, etc.
+- **Error list comparison**: Schema fixture runners sort both actual and expected errors by `(code, path)` before comparing; session `finish` steps compare sorted codes. Refs fixtures compare in order, with positions, because the order statements run in is part of the language.
+- **Location tests**: Dedicated `describe("Location tracking")` suite (TS) and `test_loc_*` tests (Rust) verify location semantics separately from fixtures: first-appearance rule, `:=` override, deletion, intermediate path nodes, multi-parse IDs, copy locations, etc.
 
 ## Release Process
 
@@ -276,21 +233,19 @@ When `input` is a `string[]`, each element is a separate `parse()` call (tests a
      `package.json` and `Cargo.toml` already agree on the current version
    - Bumps `package.json` and `Cargo.toml`, then regenerates `package-lock.json` and
      `Cargo.lock` from them, and verifies all four read the new version
-   - Runs all tests (Rust + TS) — auto-reverts the four version files on any failure
+   - Runs all tests (Rust + TS), then the two differential checks in `fuzz/` with fixed
+     seeds — auto-reverts the four version files on any failure
    - Commits `vX.Y.Z`, tags, pushes — auto-reverts commit+tag if push fails
 3. Go to GitHub Actions, trigger the **"Publish to npm"** workflow (`workflow_dispatch`)
-   - Tests again on CI, then publishes `@malloydata/motly-ts-parser` to npm
+   - Runs the TypeScript tests, then publishes `@malloydata/motly-ts-parser` to npm; a failing test stops it before the publish
    - npm secrets live on GitHub, not locally
 
 The npm package and the Rust crate share one version because one tag covers both. The
-Rust crate is not published to crates.io (yet). `bindings/typescript/interface` is
+Rust crate is not published to crates.io. `bindings/typescript/interface` is
 private and stays at 0.0.1. Tags are the version history; there are no GitHub Releases.
 
 ## Common Pitfalls
 
-1. **Array types must be quoted in schemas**: `items = "string[]"` not `items = string[]`
-2. **`@` starts special values**: `@true`, `@false`, `@none`, `@2024-...` — values containing `@` must be quoted
-3. **Three operators**: `=` (value only), `:` (properties only), `:=` (both). Space-before-brace merges, `:` replaces.
-4. **Bare strings**: Tokens like `v2` (digit after letter) are bare strings, not numbers. Only pure digit sequences (optionally with `.`, `e`, `-`) parse as numbers.
-5. **Property bags have no prototype** (TS): build them with `emptyProperties()` and read them with `getProperty()`. See "Property bags".
-6. **`file:` deps and Babel**: `file:` dependencies in `package.json` create symlinks. Babel resolves the real path and processes files it shouldn't, causing `@babel/runtime` errors. Fix: use `npm pack` tarball for local testing in downstream projects.
+1. **`@` and `$` start special values**: `@true`, `@false`, `@none`, `@2024-...`, `$path` — values containing `@` or `$` must be quoted (`abc$def` is a syntax error). A date literal must name a real date and time: `@2024-02-29` is a date, `@2023-02-29` is a syntax error
+2. **Bare strings**: A token that starts with digits and runs into a letter, like `10px` or `7e`, is a bare string, not a number.
+3. **Property bags have no prototype** (TS): build them with `emptyProperties()` and read them with `getProperty()`. See "Property bags" in `bindings/typescript/CONTEXT.md`.

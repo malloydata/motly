@@ -25,11 +25,9 @@ It is checked two ways, so the grammar can't silently drift from the language:
    syntax errors. If the language changes such that a corpus snippet stops being
    valid MOTLY, this fails and the grammar gets revisited.
 
-The parser exposes `parse → statements` (errors reported, not thrown) with spans
-at statement granularity — no per-token lexer stream — so conformance verifies
-*"the corpus stays valid MOTLY"* rather than per-span token kinds. `scope`
-(authored design intent) stays decoupled from that check; the decoupling is what
-stops a confidently-wrong scope from shipping green.
+The parser gives no token stream, so conformance can only check that each
+snippet is valid MOTLY. Whether a scope is right is checked only by the scope
+test, against the scopes written in the corpus.
 
 Both tests run under the package's normal `npm test` (they are plain
 `node --test` files). `corpus.json` is hand-authored and **not** published.
@@ -51,12 +49,12 @@ theme with no custom theme rules.
 | property name (key), incl. dotted / backtick | `entity.name.tag.motly` |
 | `=` `:=` `:` | `keyword.operator.assignment.motly` |
 | `-name` (delete), `-...` (clearAll) | `keyword.operator.negation.motly` |
-| `$path` `$^` `$^.foo` reference | `variable.other.reference.motly` (`$` punctuation, `^` operator, `.` accessor, `[n]` `constant.numeric.index`) |
+| `$path` `$^` `$^.foo` reference, as a value or as an include statement | `variable.other.reference.motly` (`$` punctuation, `^` operator, `.` accessor, `[n]` `constant.numeric.index`) |
 | `@true` `@false` `@none` | `constant.language.motly` |
 | `@env.NAME` | `support.variable.motly` |
 | `@<isoDate>` | `constant.other.date.motly` |
 | number | `constant.numeric.motly` |
-| `"…"` `"""…"""` | `string.quoted.double` / `.triple.double` + `constant.character.escape` |
+| `"…"` `"""…"""` | `string.quoted.double` / `.triple.double` + `constant.character.escape` (the escapes `\b \f \n \r \t \uXXXX \<char>`; MOTLY has no interpolation) |
 | `'…'` `'''…'''` (raw) | `string.quoted.single` / `.triple.single` (no escape scope) |
 | `<<<…>>>` heredoc (raw) | `string.unquoted.heredoc.motly` |
 | bareString in value position | `string.unquoted.motly` |
@@ -75,12 +73,13 @@ by **position**, not lookahead:
   trailing-props block are the other value positions. A bare word matched there
   is an unquoted string.
 
-The value region's `end` is *the first whitespace not consumed by a sub-rule*
-(strings, arrays, and references consume their own internal whitespace). That is
-the load-bearing trick: it's what makes `size=10 color=red` on one line color
-`color` as a key, not as part of `size`'s value — the common Malloy-tag shape.
-(A value continued onto the *next* line — legal but rare — is not covered; the
-region ends at end-of-line so multi-statement files don't bleed.)
+The value region ends at the first whitespace a sub-rule did not consume
+(strings, arrays and references consume their own internal whitespace), at `,`
+`}` `]`, or at the end of the line. That is what makes `size=10 color=red` on
+one line color `color` as a key, not as part of `size`'s value — the common
+Malloy-tag shape. TextMate matches one line at a time, so a value written on
+the line after its `=` is in statement position: a bare word or number there is
+colored as a key.
 
 ## Hazards handled
 
@@ -89,16 +88,13 @@ region ends at end-of-line so multi-statement files don't bleed.)
   silently keep only the longest. Mitigated by listing the triple forms before
   their single-char prefix, with an explicit corpus case for every string form so
   the bug would surface immediately.
-- **Recursion** — `{ }` blocks re-enter `#statements`; arrays re-enter `#value`;
-  values may carry a trailing `{ }`. Standard TextMate self-reference.
 - **Raw vs escape strings** — only `"` / `"""` get the `constant.character.escape`
   sub-rule; `'` / `'''` / `<<<>>>` are raw. Raw single strings still consume
   `\<char>` (without scoping it) so a `\'` doesn't falsely close the string,
   matching the parser.
-- **backtick is an identifier, not a string** (EBNF) — it only appears in key
-  position, scoped `entity.name.tag.motly`; there is no backtick value rule.
-- **No interpolation** — MOTLY strings have none (no `%{ }`/`${ }`). Escapes are
-  the fixed set `\b \f \n \r \t \uXXXX \<char>`.
+- **backtick is an identifier, not a string** (EBNF) — it appears as a property
+  name, in a reference path or after `@env.`, never as a value; as a key it is
+  scoped `entity.name.tag.motly`, and there is no backtick value rule.
 
 ## Consuming the grammar (e.g. from Malloy)
 
@@ -111,10 +107,8 @@ at a stable path:
 
 A consumer registers it by that scope and either highlights `.motly` files
 directly or embeds it by scope from another grammar — the same mechanism Malloy
-uses to embed `source.sql`. Malloy already depends on this package for the
-parser, so the grammar arrives with it; the Malloy-side embedding (replacing its
-inline tag-body approximation with an include of `source.motly`) is a separate
-change in the Malloy repo.
+uses to embed `source.sql`. A consumer that already depends on this package for
+the parser gets the grammar with it.
 
 ## Files
 
@@ -122,7 +116,7 @@ change in the Malloy repo.
 grammar/
   source.motly.tmGrammar.json   — the grammar (published)
   corpus.json                   — the spec (hand-authored; not published)
-  motly.sample                  — varied syntax, for eyeballing / future tooling
+  motly.sample                  — varied syntax, for viewing the highlighting in an editor
   README.md                     — this file
 test/
   grammar-scope.test.ts         — scope test (vscode-textmate)

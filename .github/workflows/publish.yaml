@@ -3,23 +3,13 @@ name: Publish to npm
 on: [workflow_dispatch]
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24.x
-      - name: Build and test
-        run: |
-          cd bindings/typescript/interface && npm ci --loglevel error && npm run build && cd -
-          cd bindings/typescript/parser && npm ci --loglevel error && npm test
-
   publish:
-    needs: test
     runs-on: ubuntu-latest
     permissions:
       id-token: write
+    defaults:
+      run:
+        working-directory: bindings/typescript/parser
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -28,7 +18,9 @@ jobs:
           registry-url: https://registry.npmjs.org
       - name: Upgrade npm for trusted publishing (OIDC)
         run: npm install -g npm@latest
-      - name: Build and publish
-        run: |
-          cd bindings/typescript/interface && npm ci --loglevel error && npm run build && cd -
-          cd bindings/typescript/parser && npm ci --loglevel error && npm run build && npm publish
+      - name: Install
+        run: npm ci --loglevel error
+      - name: Build and test
+        run: npm test
+      - name: Publish
+        run: npm publish

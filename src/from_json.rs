@@ -1,29 +1,29 @@
+use crate::error::nesting_too_deep_message;
 use crate::tree::*;
 use std::collections::BTreeMap;
 
-/// Deserialize a JSON string into a MOTLYDataNode.
-/// This is the inverse of `json::to_json`.
-pub fn from_json(input: &str) -> Result<MOTLYDataNode, String> {
-    let mut p = JsonParser::new(input);
-    let value = p.parse_data_node()?;
-    p.skip_ws();
-    if p.pos < p.input.len() {
-        return Err(format!("Trailing content at position {}", p.pos));
-    }
-    Ok(value)
+/// Deserialize a JSON string into a MOTLYNode.
+///
+/// It reads what `json::to_json` writes, with two differences that follow from
+/// what `to_json` leaves out: a date comes back as a string, and a `null` value,
+/// which is how `to_json` writes a number that is not finite, comes back as no
+/// value. Locations are not read.
+pub fn from_json(input: &str) -> Result<MOTLYNode, String> {
+    parse_document(input, false)
 }
 
-/// Deserialize a wire-format JSON string into a MOTLYDataNode.
+/// Deserialize a wire-format JSON string into a MOTLYNode: as `from_json`,
+/// but `{"$date": "..."}` in a value position is a date and locations are read.
 ///
-/// Wire format is the internal JSON dialect used between the Rust WASM
-/// module and the TypeScript wrapper. The only difference from standard
-/// JSON is that `{"$date": "..."}` in scalar positions is recognized as
-/// `Scalar::Date` rather than being treated as an unknown object.
-/// See `json::to_wire` for the serialization counterpart.
-pub fn from_wire(input: &str) -> Result<MOTLYDataNode, String> {
-    let mut p = JsonParser::new(input);
-    p.wire = true;
-    let value = p.parse_data_node()?;
+/// It reads back what `json::to_wire` writes, except that a `null` value, which is
+/// how `to_wire` writes a number that is not finite, comes back as no value.
+pub fn from_wire(input: &str) -> Result<MOTLYNode, String> {
+    parse_document(input, true)
+}
+
+fn parse_document(input: &str, wire: bool) -> Result<MOTLYNode, String> {
+    let mut p = JsonParser { input, pos: 0, wire };
+    let value = p.parse_data_node(0)?;
     p.skip_ws();
     if p.pos < p.input.len() {
         return Err(format!("Trailing content at position {}", p.pos));
@@ -32,148 +32,130 @@ pub fn from_wire(input: &str) -> Result<MOTLYDataNode, String> {
 }
 
 struct JsonParser<'a> {
-    input: &'a [u8],
+    input: &'a str,
+    /// Always on a character boundary: it moves past whole ASCII tokens or whole
+    /// runs of string text.
     pos: usize,
-    /// When true, `{"$date": "..."}` in eq position is parsed as `Scalar::Date`.
+    /// When true, `{"$date": "..."}` in eq position is parsed as `Scalar::Date`
+    /// and locations are read.
     wire: bool,
 }
 
 impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        JsonParser {
-            input: input.as_bytes(),
-            pos: 0,
-            wire: false,
+    /// The byte at `pos`, if the input has not ended.
+    fn byte(&self) -> Option<u8> {
+        self.input.as_bytes().get(self.pos).copied()
+    }
+
+    fn eat(&mut self, ch: u8) -> bool {
+        if self.byte() == Some(ch) {
+            self.pos += 1;
+            true
+        } else {
+            false
         }
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.input.len() {
-            match self.input[self.pos] {
-                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
-                _ => break,
-            }
+        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.byte() {
+            self.pos += 1;
         }
     }
 
     fn peek(&mut self) -> Option<u8> {
         self.skip_ws();
-        if self.pos < self.input.len() {
-            Some(self.input[self.pos])
-        } else {
-            None
-        }
+        self.byte()
     }
 
     fn expect(&mut self, ch: u8) -> Result<(), String> {
         self.skip_ws();
-        if self.pos < self.input.len() && self.input[self.pos] == ch {
-            self.pos += 1;
-            Ok(())
-        } else {
-            let found = if self.pos < self.input.len() {
-                format!("'{}'", self.input[self.pos] as char)
-            } else {
-                "EOF".to_string()
-            };
-            Err(format!(
-                "Expected '{}' at position {}, found {}",
-                ch as char, self.pos, found
-            ))
+        if self.eat(ch) {
+            return Ok(());
         }
+        let found = match self.byte() {
+            Some(found) => format!("'{}'", found as char),
+            None => "EOF".to_string(),
+        };
+        Err(format!(
+            "Expected '{}' at position {}, found {}",
+            ch as char, self.pos, found
+        ))
     }
 
     fn parse_string(&mut self) -> Result<String, String> {
         self.expect(b'"')?;
         let mut s = String::new();
-        while self.pos < self.input.len() {
-            let ch = self.input[self.pos];
-            if ch == b'"' {
-                self.pos += 1;
+        loop {
+            // A quote and a backslash are ASCII, so the text before the next one
+            // is whole characters.
+            let rest = &self.input[self.pos..];
+            let run = rest.find(['"', '\\']).ok_or("Unterminated string")?;
+            s.push_str(&rest[..run]);
+            self.pos += run;
+            if self.eat(b'"') {
                 return Ok(s);
             }
-            if ch == b'\\' {
-                self.pos += 1;
-                if self.pos >= self.input.len() {
-                    return Err("Unexpected end of input in string escape".to_string());
+
+            self.pos += 1;
+            let Some(escape) = self.byte() else {
+                return Err("Unexpected end of input in string escape".to_string());
+            };
+            match escape {
+                b'"' => s.push('"'),
+                b'\\' => s.push('\\'),
+                b'/' => s.push('/'),
+                b'n' => s.push('\n'),
+                b'r' => s.push('\r'),
+                b't' => s.push('\t'),
+                b'b' => s.push('\u{0008}'),
+                b'f' => s.push('\u{000C}'),
+                b'u' => {
+                    self.pos += 1;
+                    s.push(self.parse_unicode_escape()?);
+                    continue; // the escape is already consumed
                 }
-                match self.input[self.pos] {
-                    b'"' => s.push('"'),
-                    b'\\' => s.push('\\'),
-                    b'/' => s.push('/'),
-                    b'n' => s.push('\n'),
-                    b'r' => s.push('\r'),
-                    b't' => s.push('\t'),
-                    b'b' => s.push('\u{0008}'),
-                    b'f' => s.push('\u{000C}'),
-                    b'u' => {
-                        self.pos += 1;
-                        let cp = self.parse_hex4()?;
-                        // Handle surrogate pairs
-                        if (0xD800..=0xDBFF).contains(&cp) {
-                            // High surrogate — expect \uXXXX low surrogate
-                            if self.pos + 1 < self.input.len()
-                                && self.input[self.pos] == b'\\'
-                                && self.input[self.pos + 1] == b'u'
-                            {
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if (0xDC00..=0xDFFF).contains(&low) {
-                                    let cp = 0x10000
-                                        + ((cp as u32 - 0xD800) << 10)
-                                        + (low as u32 - 0xDC00);
-                                    if let Some(c) = char::from_u32(cp) {
-                                        s.push(c);
-                                    }
-                                } else {
-                                    s.push(char::REPLACEMENT_CHARACTER);
-                                }
-                            } else {
-                                s.push(char::REPLACEMENT_CHARACTER);
-                            }
-                        } else if let Some(c) = char::from_u32(cp as u32) {
-                            s.push(c);
-                        } else {
-                            s.push(char::REPLACEMENT_CHARACTER);
-                        }
-                        continue; // parse_hex4 already advanced pos
-                    }
-                    other => {
-                        return Err(format!("Unknown escape '\\{}'", other as char));
-                    }
-                }
-                self.pos += 1;
-            } else {
-                // Regular UTF-8 byte — decode properly
-                let start = self.pos;
-                // Figure out how many bytes this UTF-8 char is
-                let width = utf8_char_width(ch);
-                if self.pos + width > self.input.len() {
-                    return Err("Invalid UTF-8 in JSON string".to_string());
-                }
-                let slice = &self.input[start..start + width];
-                match std::str::from_utf8(slice) {
-                    Ok(cs) => {
-                        s.push_str(cs);
-                        self.pos += width;
-                    }
-                    Err(_) => {
-                        return Err("Invalid UTF-8 in JSON string".to_string());
-                    }
+                other => {
+                    return Err(format!("Unknown escape '\\{}'", other as char));
                 }
             }
+            self.pos += 1;
         }
-        Err("Unterminated string".to_string())
+    }
+
+    /// The character of a `\uXXXX` escape, after the `\u`. A high surrogate must be
+    /// followed at once by a low surrogate escape, and the two are one character;
+    /// a surrogate written any other way is an error, as it is in MOTLY source.
+    fn parse_unicode_escape(&mut self) -> Result<char, String> {
+        const UNPAIRED: &str = "A \\u escape of half a surrogate pair must come with its other half";
+        let unit = u32::from(self.parse_hex4()?);
+        if !(0xD800..=0xDFFF).contains(&unit) {
+            return char::from_u32(unit).ok_or_else(|| UNPAIRED.to_string());
+        }
+        if unit >= 0xDC00 || !self.input[self.pos..].starts_with("\\u") {
+            return Err(UNPAIRED.to_string());
+        }
+        self.pos += 2;
+        let low = u32::from(self.parse_hex4()?);
+        if !(0xDC00..=0xDFFF).contains(&low) {
+            return Err(UNPAIRED.to_string());
+        }
+        char::from_u32(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)).ok_or_else(|| UNPAIRED.to_string())
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
         if self.pos + 4 > self.input.len() {
             return Err("Unexpected end of input in \\u escape".to_string());
         }
-        let hex = &self.input[self.pos..self.pos + 4];
-        let hex_str = std::str::from_utf8(hex).map_err(|_| "Invalid hex in \\u escape")?;
-        let val = u16::from_str_radix(hex_str, 16)
-            .map_err(|_| format!("Invalid hex in \\u escape: {}", hex_str))?;
+        let hex = self
+            .input
+            .get(self.pos..self.pos + 4)
+            .ok_or("Invalid hex in \\u escape")?;
+        // `from_str_radix` alone would take a leading sign.
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("Invalid hex in \\u escape: {}", hex));
+        }
+        let val = u16::from_str_radix(hex, 16)
+            .map_err(|_| format!("Invalid hex in \\u escape: {}", hex))?;
         self.pos += 4;
         Ok(val)
     }
@@ -182,27 +164,19 @@ impl<'a> JsonParser<'a> {
         self.skip_ws();
         let start = self.pos;
         // Consume: optional minus, digits, optional .digits, optional e/E[+-]digits
-        if self.pos < self.input.len() && self.input[self.pos] == b'-' {
-            self.pos += 1;
-        }
+        self.eat(b'-');
         self.consume_digits();
-        if self.pos < self.input.len() && self.input[self.pos] == b'.' {
-            self.pos += 1;
+        if self.eat(b'.') {
             self.consume_digits();
         }
-        if self.pos < self.input.len()
-            && (self.input[self.pos] == b'e' || self.input[self.pos] == b'E')
-        {
+        if let Some(b'e' | b'E') = self.byte() {
             self.pos += 1;
-            if self.pos < self.input.len()
-                && (self.input[self.pos] == b'+' || self.input[self.pos] == b'-')
-            {
+            if let Some(b'+' | b'-') = self.byte() {
                 self.pos += 1;
             }
             self.consume_digits();
         }
-        let num_str = std::str::from_utf8(&self.input[start..self.pos])
-            .map_err(|_| "Invalid number encoding")?;
+        let num_str = &self.input[start..self.pos];
         num_str
             .parse::<f64>()
             .map_err(|e| format!("Invalid number \"{}\": {}", num_str, e))
@@ -217,16 +191,17 @@ impl<'a> JsonParser<'a> {
     }
 
     fn consume_digits(&mut self) {
-        while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
+        while self.byte().is_some_and(|b| b.is_ascii_digit()) {
             self.pos += 1;
         }
     }
 
     fn parse_literal(&mut self, expected: &[u8]) -> Result<(), String> {
-        if self.pos + expected.len() > self.input.len() {
+        let bytes = self.input.as_bytes();
+        if self.pos + expected.len() > bytes.len() {
             return Err("Unexpected end of input".to_string());
         }
-        if &self.input[self.pos..self.pos + expected.len()] == expected {
+        if &bytes[self.pos..self.pos + expected.len()] == expected {
             self.pos += expected.len();
             Ok(())
         } else {
@@ -234,59 +209,58 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    /// Parse a JSON object that represents a MOTLYDataNode.
+    /// Parse a JSON object that represents a MOTLYNode at `depth` below the root.
     /// Nodes have optional "deleted", "eq", "properties", and "location" keys.
-    fn parse_data_node(&mut self) -> Result<MOTLYDataNode, String> {
+    fn parse_data_node(&mut self, depth: usize) -> Result<MOTLYNode, String> {
+        if depth > MAX_DEPTH {
+            return Err(nesting_too_deep_message());
+        }
         self.expect(b'{')?;
-
-        let mut eq: Option<EqValue> = None;
-        let mut properties: Option<BTreeMap<String, MOTLYNode>> = None;
-        let mut deleted = false;
-        let mut location: Option<MOTLYLocation> = None;
-
+        let mut node = MOTLYNode::new();
         if self.peek() != Some(b'}') {
             loop {
-                let key = self.parse_string()?;
-                self.expect(b':')?;
-
-                match key.as_str() {
-                    "deleted" => {
-                        self.skip_ws();
-                        self.parse_literal(b"true")?;
-                        deleted = true;
-                    }
-                    "eq" => {
-                        eq = Some(self.parse_eq()?);
-                    }
-                    "properties" => {
-                        properties = Some(self.parse_properties()?);
-                    }
-                    "location" if self.wire => {
-                        location = Some(self.parse_location()?);
-                    }
-                    _ => {
-                        // Skip unknown keys
-                        self.skip_json_value()?;
-                    }
-                }
-
+                self.parse_node_entry(&mut node, depth)?;
                 self.skip_ws();
-                if self.pos < self.input.len() && self.input[self.pos] == b',' {
-                    self.pos += 1;
-                } else {
+                if !self.eat(b',') {
                     break;
                 }
             }
         }
-
         self.expect(b'}')?;
+        Ok(node)
+    }
 
-        Ok(MOTLYDataNode {
-            eq,
-            properties,
-            deleted,
-            location,
-        })
+    /// Parse one `"key": value` of a node into `node`. Kept apart from
+    /// `parse_data_node` so the frames that nesting recurses through stay small.
+    fn parse_node_entry(&mut self, node: &mut MOTLYNode, depth: usize) -> Result<(), String> {
+        let key = self.parse_string()?;
+        self.expect(b':')?;
+        match key.as_str() {
+            "deleted" => {
+                self.skip_ws();
+                self.parse_literal(b"true")?;
+                node.deleted = true;
+            }
+            "eq" => {
+                // `null` is how a number that is not finite is written: it reads as no value.
+                if self.peek() == Some(b'n') {
+                    self.parse_literal(b"null")?;
+                } else {
+                    node.eq = Some(self.parse_eq(depth)?);
+                }
+            }
+            "properties" => {
+                node.properties = Some(self.parse_properties(depth)?);
+            }
+            "location" if self.wire => {
+                node.location = Some(self.parse_location()?);
+            }
+            _ => {
+                // Skip unknown keys
+                self.skip_json_value(0)?;
+            }
+        }
+        Ok(())
     }
 
     /// Parse a location object: {"parseId":N,"begin":{...},"end":{...}}
@@ -301,15 +275,16 @@ impl<'a> JsonParser<'a> {
                 let key = self.parse_string()?;
                 self.expect(b':')?;
                 match key.as_str() {
-                    "parseId" => parse_id = self.parse_usize()? as u32,
+                    "parseId" => {
+                        let id = self.parse_usize()?;
+                        parse_id = u32::try_from(id).map_err(|_| format!("parseId {} is too large", id))?;
+                    }
                     "begin" => begin = self.parse_position_obj()?,
                     "end" => end = self.parse_position_obj()?,
-                    _ => { self.skip_json_value()?; }
+                    _ => { self.skip_json_value(0)?; }
                 }
                 self.skip_ws();
-                if self.pos < self.input.len() && self.input[self.pos] == b',' {
-                    self.pos += 1;
-                } else {
+                if !self.eat(b',') {
                     break;
                 }
             }
@@ -333,12 +308,10 @@ impl<'a> JsonParser<'a> {
                     "line" => line = self.parse_usize()?,
                     "column" => column = self.parse_usize()?,
                     "offset" => offset = self.parse_usize()?,
-                    _ => { self.skip_json_value()?; }
+                    _ => { self.skip_json_value(0)?; }
                 }
                 self.skip_ws();
-                if self.pos < self.input.len() && self.input[self.pos] == b',' {
-                    self.pos += 1;
-                } else {
+                if !self.eat(b',') {
                     break;
                 }
             }
@@ -347,109 +320,17 @@ impl<'a> JsonParser<'a> {
         Ok(crate::error::Position { line, column, offset })
     }
 
-    /// Parse a MOTLYNode: either a data node or a link reference.
-    /// Peeks at the JSON object to determine which variant.
-    fn parse_node(&mut self) -> Result<MOTLYNode, String> {
-        self.skip_ws();
-        // Must be an object — peek inside to check for "linkTo"/"linkUps"
-        let saved_pos = self.pos;
-        self.expect(b'{')?;
-
-        // Peek at the first key
-        if self.peek() == Some(b'"') {
-            let key = self.parse_string()?;
-
-            if key == "linkTo" || key == "linkUps" {
-                // This is a Ref — parse both keys in either order
-                self.expect(b':')?;
-                let mut link_to: Option<Vec<RefSegment>> = None;
-                let mut link_ups: Option<usize> = None;
-
-                if key == "linkTo" {
-                    link_to = Some(self.parse_ref_segments()?);
-                } else {
-                    link_ups = Some(self.parse_usize()?);
-                }
-
-                // Check for second key
-                self.skip_ws();
-                if self.pos < self.input.len() && self.input[self.pos] == b',' {
-                    self.pos += 1;
-                    let key2 = self.parse_string()?;
-                    self.expect(b':')?;
-                    if key2 == "linkTo" && link_to.is_none() {
-                        link_to = Some(self.parse_ref_segments()?);
-                    } else if key2 == "linkUps" && link_ups.is_none() {
-                        link_ups = Some(self.parse_usize()?);
-                    } else {
-                        // Unknown or duplicate key — skip its value
-                        self.skip_json_value()?;
-                    }
-                }
-
-                self.expect(b'}')?;
-                let link_to = link_to.ok_or_else(|| "Ref object missing \"linkTo\" key".to_string())?;
-                return Ok(MOTLYNode::Ref {
-                    link_to,
-                    link_ups: link_ups.unwrap_or(0),
-                });
-            }
-
-            // Not a linkTo/linkUps — restore position and parse as a full data node
-            self.pos = saved_pos;
-            let node = self.parse_data_node()?;
-            return Ok(MOTLYNode::Data(node));
-        }
-
-        // Empty object {} or starts with non-string — restore and parse as data node
-        self.pos = saved_pos;
-        let node = self.parse_data_node()?;
-        Ok(MOTLYNode::Data(node))
-    }
-
-    /// Parse a JSON array of ref segments: strings become Name, numbers become Index.
-    fn parse_ref_segments(&mut self) -> Result<Vec<RefSegment>, String> {
-        self.expect(b'[')?;
-        let mut segments = Vec::new();
-
-        if self.peek() != Some(b']') {
-            loop {
-                match self.peek() {
-                    Some(b'"') => {
-                        let name = self.parse_string()?;
-                        segments.push(RefSegment::Name(name));
-                    }
-                    Some(ch) if ch == b'-' || ch.is_ascii_digit() => {
-                        let n = self.parse_usize()?;
-                        segments.push(RefSegment::Index(n));
-                    }
-                    _ => return Err(format!("Expected string or number in linkTo array at position {}", self.pos)),
-                }
-
-                self.skip_ws();
-                if self.pos < self.input.len() && self.input[self.pos] == b',' {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        self.expect(b']')?;
-        Ok(segments)
-    }
-
     /// Parse an eq value: a scalar, an array, or a special object
     /// (`{"$date": "..."}` in wire mode, or `{"env": "..."}`).
-    fn parse_eq(&mut self) -> Result<EqValue, String> {
+    fn parse_eq(&mut self, depth: usize) -> Result<EqValue, String> {
         match self.peek() {
             Some(b'[') => {
-                let arr = self.parse_array()?;
+                let arr = self.parse_array(depth)?;
                 Ok(EqValue::Array(arr))
             }
             Some(b'{') => {
                 // Could be: {"$date": "..."} (wire mode) or {"env": "..."}
-                let saved_pos = self.pos;
+                let object_start = self.pos;
                 self.expect(b'{')?;
                 let key = self.parse_string()?;
                 self.expect(b':')?;
@@ -465,14 +346,10 @@ impl<'a> JsonParser<'a> {
                         self.expect(b'}')?;
                         Ok(EqValue::EnvRef(value))
                     }
-                    _ => {
-                        // Unknown object in eq position — restore and treat as error
-                        self.pos = saved_pos;
-                        Err(format!(
-                            "Unexpected object in eq position with key \"{}\" at position {}",
-                            key, saved_pos
-                        ))
-                    }
+                    _ => Err(format!(
+                        "Unexpected object in eq position with key \"{}\" at position {}",
+                        key, object_start
+                    )),
                 }
             }
             _ => {
@@ -509,20 +386,21 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    /// Parse a JSON array of MOTLYNode values.
-    fn parse_array(&mut self) -> Result<Vec<MOTLYNode>, String> {
+    /// Parse a JSON array of the elements of a node at `depth`.
+    fn parse_array(&mut self, depth: usize) -> Result<Vec<MOTLYNode>, String> {
         self.expect(b'[')?;
         let mut arr = Vec::new();
 
         if self.peek() != Some(b']') {
             loop {
-                let node = self.parse_node()?;
-                arr.push(node);
+                let element = self.parse_data_node(depth + 1)?;
+                if element.deleted {
+                    return Err("An array element cannot be deleted".to_string());
+                }
+                arr.push(element);
 
                 self.skip_ws();
-                if self.pos < self.input.len() && self.input[self.pos] == b',' {
-                    self.pos += 1;
-                } else {
+                if !self.eat(b',') {
                     break;
                 }
             }
@@ -532,8 +410,8 @@ impl<'a> JsonParser<'a> {
         Ok(arr)
     }
 
-    /// Parse a JSON object as a BTreeMap<String, MOTLYNode>.
-    fn parse_properties(&mut self) -> Result<BTreeMap<String, MOTLYNode>, String> {
+    /// Parse a JSON object as the properties of a node at `depth`.
+    fn parse_properties(&mut self, depth: usize) -> Result<BTreeMap<String, MOTLYNode>, String> {
         self.expect(b'{')?;
         let mut map = BTreeMap::new();
 
@@ -541,13 +419,11 @@ impl<'a> JsonParser<'a> {
             loop {
                 let key = self.parse_string()?;
                 self.expect(b':')?;
-                let value = self.parse_node()?;
+                let value = self.parse_data_node(depth + 1)?;
                 map.insert(key, value);
 
                 self.skip_ws();
-                if self.pos < self.input.len() && self.input[self.pos] == b',' {
-                    self.pos += 1;
-                } else {
+                if !self.eat(b',') {
                     break;
                 }
             }
@@ -557,8 +433,11 @@ impl<'a> JsonParser<'a> {
         Ok(map)
     }
 
-    /// Skip over an arbitrary JSON value (for unknown keys).
-    fn skip_json_value(&mut self) -> Result<(), String> {
+    /// Skip over an arbitrary JSON value (for unknown keys) nested `depth` deep.
+    fn skip_json_value(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_DEPTH {
+            return Err(nesting_too_deep_message());
+        }
         match self.peek() {
             Some(b'"') => {
                 self.parse_string()?;
@@ -569,11 +448,9 @@ impl<'a> JsonParser<'a> {
                     loop {
                         self.parse_string()?; // key
                         self.expect(b':')?;
-                        self.skip_json_value()?;
+                        self.skip_json_value(depth + 1)?;
                         self.skip_ws();
-                        if self.pos < self.input.len() && self.input[self.pos] == b',' {
-                            self.pos += 1;
-                        } else {
+                        if !self.eat(b',') {
                             break;
                         }
                     }
@@ -584,11 +461,9 @@ impl<'a> JsonParser<'a> {
                 self.expect(b'[')?;
                 if self.peek() != Some(b']') {
                     loop {
-                        self.skip_json_value()?;
+                        self.skip_json_value(depth + 1)?;
                         self.skip_ws();
-                        if self.pos < self.input.len() && self.input[self.pos] == b',' {
-                            self.pos += 1;
-                        } else {
+                        if !self.eat(b',') {
                             break;
                         }
                     }
@@ -615,23 +490,13 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-fn utf8_char_width(first_byte: u8) -> usize {
-    match first_byte {
-        0..=0x7F => 1,
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF7 => 4,
-        _ => 1, // invalid leading byte, consume 1
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn round_trip_empty() {
-        let v = MOTLYDataNode::new();
+        let v = MOTLYNode::new();
         let json = v.to_json();
         let v2 = from_json(&json).unwrap();
         assert_eq!(v, v2);
@@ -639,7 +504,7 @@ mod tests {
 
     #[test]
     fn round_trip_scalar_string() {
-        let v = MOTLYDataNode::with_eq(EqValue::Scalar(Scalar::String("hello".to_string())));
+        let v = MOTLYNode::with_eq(EqValue::Scalar(Scalar::String("hello".to_string())));
         let json = v.to_json();
         let v2 = from_json(&json).unwrap();
         assert_eq!(v, v2);
@@ -647,7 +512,7 @@ mod tests {
 
     #[test]
     fn round_trip_scalar_number() {
-        let v = MOTLYDataNode::with_eq(EqValue::Scalar(Scalar::Number(42.0)));
+        let v = MOTLYNode::with_eq(EqValue::Scalar(Scalar::Number(42.0)));
         let json = v.to_json();
         let v2 = from_json(&json).unwrap();
         assert_eq!(v, v2);
@@ -655,7 +520,7 @@ mod tests {
 
     #[test]
     fn round_trip_scalar_boolean() {
-        let v = MOTLYDataNode::with_eq(EqValue::Scalar(Scalar::Boolean(true)));
+        let v = MOTLYNode::with_eq(EqValue::Scalar(Scalar::Boolean(true)));
         let json = v.to_json();
         let v2 = from_json(&json).unwrap();
         assert_eq!(v, v2);
@@ -663,7 +528,7 @@ mod tests {
 
     #[test]
     fn round_trip_deleted() {
-        let v = MOTLYDataNode::deleted();
+        let v = MOTLYNode::deleted();
         let json = v.to_json();
         let v2 = from_json(&json).unwrap();
         assert_eq!(v, v2);
@@ -671,32 +536,15 @@ mod tests {
 
     #[test]
     fn round_trip_with_properties() {
-        let mut v = MOTLYDataNode::new();
+        let mut v = MOTLYNode::new();
         let mut props = BTreeMap::new();
         props.insert(
             "name".to_string(),
-            MOTLYNode::Data(MOTLYDataNode::with_eq(EqValue::Scalar(Scalar::String("test".to_string())))),
+            MOTLYNode::with_eq(EqValue::Scalar(Scalar::String("test".to_string()))),
         );
         props.insert(
             "count".to_string(),
-            MOTLYNode::Data(MOTLYDataNode::with_eq(EqValue::Scalar(Scalar::Number(5.0)))),
-        );
-        v.properties = Some(props);
-        let json = v.to_json();
-        let v2 = from_json(&json).unwrap();
-        assert_eq!(v, v2);
-    }
-
-    #[test]
-    fn round_trip_with_ref() {
-        let mut v = MOTLYDataNode::new();
-        let mut props = BTreeMap::new();
-        props.insert(
-            "link".to_string(),
-            MOTLYNode::Ref {
-                link_to: vec![RefSegment::Name("parent".to_string()), RefSegment::Name("name".to_string())],
-                link_ups: 1,
-            },
+            MOTLYNode::with_eq(EqValue::Scalar(Scalar::Number(5.0))),
         );
         v.properties = Some(props);
         let json = v.to_json();
@@ -706,11 +554,11 @@ mod tests {
 
     #[test]
     fn round_trip_with_env_ref() {
-        let mut v = MOTLYDataNode::new();
+        let mut v = MOTLYNode::new();
         let mut props = BTreeMap::new();
         props.insert(
             "path".to_string(),
-            MOTLYNode::Data(MOTLYDataNode::with_eq(EqValue::EnvRef("HOME".to_string()))),
+            MOTLYNode::with_eq(EqValue::EnvRef("HOME".to_string())),
         );
         v.properties = Some(props);
         let json = v.to_json();
@@ -721,14 +569,10 @@ mod tests {
     #[test]
     fn round_trip_array() {
         let arr = vec![
-            MOTLYNode::Data(MOTLYDataNode::with_eq(EqValue::Scalar(Scalar::String("a".to_string())))),
-            MOTLYNode::Data(MOTLYDataNode::with_eq(EqValue::Scalar(Scalar::Number(2.0)))),
-            MOTLYNode::Ref {
-                link_to: vec![RefSegment::Name("root".to_string())],
-                link_ups: 0,
-            },
+            MOTLYNode::with_eq(EqValue::Scalar(Scalar::String("a".to_string()))),
+            MOTLYNode::with_eq(EqValue::Scalar(Scalar::Number(2.0))),
         ];
-        let v = MOTLYDataNode::with_eq(EqValue::Array(arr));
+        let v = MOTLYNode::with_eq(EqValue::Array(arr));
         let json = v.to_json();
         let v2 = from_json(&json).unwrap();
         assert_eq!(v, v2);
@@ -736,11 +580,11 @@ mod tests {
 
     #[test]
     fn round_trip_pretty() {
-        let mut v = MOTLYDataNode::new();
+        let mut v = MOTLYNode::new();
         let mut props = BTreeMap::new();
         props.insert(
             "x".to_string(),
-            MOTLYNode::Data(MOTLYDataNode::with_eq(EqValue::Scalar(Scalar::Boolean(false)))),
+            MOTLYNode::with_eq(EqValue::Scalar(Scalar::Boolean(false))),
         );
         v.properties = Some(props);
         let json = v.to_json_pretty();
@@ -750,7 +594,7 @@ mod tests {
 
     #[test]
     fn round_trip_escaped_string() {
-        let v = MOTLYDataNode::with_eq(EqValue::Scalar(Scalar::String(
+        let v = MOTLYNode::with_eq(EqValue::Scalar(Scalar::String(
             "line1\nline2\ttab\"quote\\back".to_string(),
         )));
         let json = v.to_json();
@@ -760,10 +604,54 @@ mod tests {
 
     #[test]
     fn round_trip_negative_number() {
-        let v = MOTLYDataNode::with_eq(EqValue::Scalar(Scalar::Number(-3.14)));
+        let v = MOTLYNode::with_eq(EqValue::Scalar(Scalar::Number(-2.5)));
         let json = v.to_json();
         let v2 = from_json(&json).unwrap();
         assert_eq!(v, v2);
+    }
+
+    #[test]
+    fn surrogate_escapes_must_be_a_pair() {
+        let v = from_json(r#"{"eq":"x\ud83d\ude00y"}"#).unwrap();
+        assert_eq!(v.eq, Some(EqValue::Scalar(Scalar::String("x\u{1F600}y".to_string()))));
+        // A high surrogate followed by another character, by an escape that is not
+        // a low surrogate, and by nothing; then a low surrogate on its own.
+        assert!(from_json(r#"{"eq":"x\ud83dy"}"#).is_err());
+        assert!(from_json(r#"{"eq":"x\ud83d\u00e9y"}"#).is_err());
+        assert!(from_json(r#"{"eq":"x\ud83d"}"#).is_err());
+        assert!(from_json(r#"{"eq":"x\ude00y"}"#).is_err());
+    }
+
+    #[test]
+    fn a_sign_in_a_unicode_escape_is_an_error() {
+        let v = from_json(r#"{"eq":"\u0041"}"#).unwrap();
+        assert_eq!(v.eq, Some(EqValue::Scalar(Scalar::String("A".to_string()))));
+        assert!(from_json(r#"{"eq":"\u+041"}"#).is_err());
+        assert!(from_json(r#"{"eq":"\u-041"}"#).is_err());
+    }
+
+    #[test]
+    fn a_null_value_reads_as_no_value() {
+        let v = from_json(r#"{"eq":null,"properties":{"a":{"eq":null}}}"#).unwrap();
+        assert_eq!(v.eq, None);
+        assert_eq!(v.properties.as_ref().unwrap()["a"].eq, None);
+        // What the writer makes of a number that is not finite comes back that way.
+        let big = MOTLYNode::with_eq(EqValue::Scalar(Scalar::Number(f64::INFINITY)));
+        assert_eq!(from_json(&big.to_json()).unwrap().eq, None);
+        assert_eq!(from_wire(&crate::json::to_wire(&big)).unwrap().eq, None);
+    }
+
+    #[test]
+    fn a_deleted_array_element_is_an_error() {
+        assert!(from_json(r#"{"eq":[{"eq":1},{}]}"#).is_ok());
+        assert!(from_json(r#"{"eq":[{"eq":1},{"deleted":true}]}"#).is_err());
+        assert!(from_json(r#"{"properties":{"a":{"deleted":true}}}"#).is_ok());
+    }
+
+    #[test]
+    fn parse_id_too_large_is_an_error() {
+        assert!(from_wire(r#"{"location":{"parseId":4294967295}}"#).is_ok());
+        assert!(from_wire(r#"{"location":{"parseId":4294967296}}"#).is_err());
     }
 
     #[test]
@@ -776,10 +664,7 @@ mod tests {
             Some(EqValue::Scalar(Scalar::String("hello".to_string())))
         );
         let props = v.properties.unwrap();
-        let sub = match props.get("sub").unwrap() {
-            MOTLYNode::Data(n) => n,
-            _ => panic!("Expected Data node"),
-        };
+        let sub = props.get("sub").unwrap();
         assert_eq!(sub.eq, Some(EqValue::Scalar(Scalar::Number(42.0))));
     }
 }

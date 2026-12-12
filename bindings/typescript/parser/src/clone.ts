@@ -1,27 +1,19 @@
-import { MOTLYNode, MOTLYDataNode, isRef, isEnvRef, emptyProperties } from "../../interface/src/types";
+import { MOTLYNode, MOTLYValue, isEnvRef, emptyProperties } from "../../interface/src/types";
 
-/** Deep clone a MOTLYDataNode. */
-export function cloneNode(value: MOTLYDataNode): MOTLYDataNode {
-  const result: MOTLYDataNode = {};
+/** Deep clone a MOTLYNode exactly, deleted markers and locations included. */
+export function cloneNode(value: MOTLYNode): MOTLYNode {
+  const result: MOTLYNode = {};
 
   if (value.deleted) result.deleted = true;
 
   if (value.eq !== undefined) {
-    if (value.eq instanceof Date) {
-      result.eq = new Date(value.eq.getTime());
-    } else if (Array.isArray(value.eq)) {
-      result.eq = value.eq.map(cloneMotlyNode);
-    } else if (isEnvRef(value.eq)) {
-      result.eq = { env: value.eq.env };
-    } else {
-      result.eq = value.eq;
-    }
+    result.eq = Array.isArray(value.eq) ? value.eq.map(cloneNode) : cloneScalar(value.eq);
   }
 
   if (value.properties) {
     const props = emptyProperties();
     for (const key of Object.keys(value.properties)) {
-      props[key] = cloneMotlyNode(value.properties[key]);
+      props[key] = cloneNode(value.properties[key]);
     }
     result.properties = props;
   }
@@ -37,16 +29,37 @@ export function cloneNode(value: MOTLYDataNode): MOTLYDataNode {
   return result;
 }
 
-/** Deep clone a MOTLYNode (either a data node or a ref). */
-export function cloneMotlyNode(node: MOTLYNode): MOTLYNode {
-  if (isRef(node)) {
-    return { linkTo: [...node.linkTo], linkUps: node.linkUps };
+/**
+ * Deep copy a live node as a reference copies it: deleted nodes are left out
+ * at any depth, and every node keeps its location.
+ */
+export function copyLiveNode(node: MOTLYNode): MOTLYNode {
+  const result: MOTLYNode = {};
+  const eq = copyLiveValue(node.eq);
+  if (eq !== undefined) result.eq = eq;
+
+  if (node.properties) {
+    const props = emptyProperties();
+    for (const key of Object.keys(node.properties)) {
+      const child = node.properties[key];
+      if (!child.deleted) props[key] = copyLiveNode(child);
+    }
+    result.properties = props;
   }
-  return cloneNode(node);
+
+  if (node.location) result.location = node.location;
+  return result;
 }
 
-/** @deprecated Use cloneNode instead. */
-export const cloneValue = cloneNode;
+/** Deep copy a value as a reference copies it. */
+export function copyLiveValue(eq: MOTLYValue | undefined): MOTLYValue | undefined {
+  if (eq === undefined) return undefined;
+  if (Array.isArray(eq)) return eq.map(copyLiveNode);
+  return cloneScalar(eq);
+}
 
-/** @deprecated Use cloneMotlyNode instead. */
-export const clonePropertyValue = cloneMotlyNode;
+function cloneScalar(eq: Exclude<MOTLYValue, MOTLYNode[]>): Exclude<MOTLYValue, MOTLYNode[]> {
+  if (eq instanceof Date) return new Date(eq.getTime());
+  if (isEnvRef(eq)) return { env: eq.env };
+  return eq;
+}

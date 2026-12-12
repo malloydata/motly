@@ -699,5 +699,17 @@
   {"name": "user type named toString does not shadow a pre-loaded type", "schema": "TYPES { toString { VALUE = string } }  REQUIRED { name = toString }", "input": "name = hi", "expectedErrors": []},
   {"name": "required property named toString is missing", "schema": "ADDITIONAL = accept  REQUIRED { toString = string }", "input": "other = 1", "expectedErrors": [{"code": "missing-required", "path": ["toString"]}]},
   {"name": "required property named constructor is present", "schema": "REQUIRED { constructor = string }", "input": "constructor = hi", "expectedErrors": []},
-  {"name": "unknown property named __proto__ is rejected", "schema": "ADDITIONAL = reject  REQUIRED { name = string }", "input": "name = hi  __proto__ = 1", "expectedErrors": [{"code": "unknown-property", "path": ["__proto__"]}]}
+  {"name": "unknown property named __proto__ is rejected", "schema": "ADDITIONAL = reject  REQUIRED { name = string }", "input": "name = hi  __proto__ = 1", "expectedErrors": [{"code": "unknown-property", "path": ["__proto__"]}]},
+  {"name": "pattern with a back-reference is an invalid schema", "schema": "REQUIRED { w { VALUE = string { MATCHES = '^(a)\\1$' } } }", "input": "w = aa", "expectedErrors": [{"code": "invalid-schema", "path": ["w"]}]},
+  {"name": "pattern with a named back-reference is an invalid schema", "schema": "REQUIRED { w { VALUE = string { MATCHES = '^(?<x>a)\\k<x>$' } } }", "input": "w = aa", "expectedErrors": [{"code": "invalid-schema", "path": ["w"]}]},
+  {"name": "pattern with a look-ahead is an invalid schema", "schema": "REQUIRED { w { VALUE = string { MATCHES = '^(?=a)a$' } } }", "input": "w = a", "expectedErrors": [{"code": "invalid-schema", "path": ["w"]}]},
+  {"name": "pattern with a negative look-ahead is an invalid schema", "schema": "REQUIRED { w { VALUE = string { MATCHES = '^(?!b)a$' } } }", "input": "w = a", "expectedErrors": [{"code": "invalid-schema", "path": ["w"]}]},
+  {"name": "pattern with a look-behind is an invalid schema", "schema": "REQUIRED { w { VALUE = string { MATCHES = '(?<=a)b' } } }", "input": "w = ab", "expectedErrors": [{"code": "invalid-schema", "path": ["w"]}]},
+  {"name": "pattern with a negative look-behind is an invalid schema", "schema": "REQUIRED { w { VALUE = string { MATCHES = '(?<!a)b$' } } }", "input": "w = cb", "expectedErrors": [{"code": "invalid-schema", "path": ["w"]}]},
+  {"name": "pattern with a named group is allowed", "schema": "REQUIRED { w { VALUE = string { MATCHES = '^(?<year>\\d{4})$' } } }", "input": "w = \"2024\"", "expectedErrors": []},
+  {"name": "pattern with a non-capturing group is allowed", "schema": "REQUIRED { w { VALUE = string { MATCHES = '^(?:ab)+$' } } }", "input": "w = abab", "expectedErrors": []},
+  {"name": "pattern with an escaped parenthesis and question mark is allowed", "schema": "REQUIRED { w { VALUE = string { MATCHES = '^\\(\\?=\\)$' } } }", "input": "w = \"(?=)\"", "expectedErrors": []},
+  {"name": "pattern with an escaped backslash before a digit is allowed", "schema": "REQUIRED { w { VALUE = string { MATCHES = '^a\\\\1$' } } }", "input": "w = 'a\\1'", "expectedErrors": []},
+  {"name": "pattern with a look-ahead written inside a character class is allowed", "schema": "REQUIRED { w { VALUE = string { MATCHES = '^[(?=]+$' } } }", "input": "w = \"(?=\"", "expectedErrors": []},
+  {"name": "a deleted property counts as missing", "schema": "REQUIRED { c = string }", "input": "c = x\n-c", "expectedErrors": [{"code": "missing-required", "path": ["c"]}]}
 ]
